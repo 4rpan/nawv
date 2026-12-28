@@ -1,0 +1,591 @@
+package nawv
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.colorResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import nawv.data.model.NawvConfig
+import nawv.data.model.NawvHomeTab
+import nawv.signing.KeyBackupCrypto
+import nawv.ui.KeyBackupDialogMode
+import nawv.ui.MainViewModel
+import nawv.ui.components.FloatingIslandBottomBar
+import nawv.ui.components.NawvAdaptiveNavRail
+import nawv.ui.screens.BringYourOwnApkDrawer
+import nawv.ui.screens.CreateKeyBackupDialog
+import nawv.ui.screens.DetectedKeyBackupCard
+import nawv.ui.screens.ExploreScreen
+import nawv.ui.screens.ImportScreen
+import nawv.ui.screens.InstallPermissionGuideScreen
+import nawv.ui.screens.InstalledScreen
+import nawv.ui.screens.InstallerSettingsScreen
+import nawv.ui.screens.RestoreKeyBackupDialog
+import nawv.ui.screens.StartupPermissionsScreen
+import nawv.ui.theme.LocalGitHubColors
+import nawv.ui.theme.NawvTheme
+
+private sealed interface IncomingSharePayload {
+    data class ApkViewUri(val uri: Uri) : IncomingSharePayload
+    data class SharedStreamUri(val uri: Uri) : IncomingSharePayload
+    data class SharedText(val text: String) : IncomingSharePayload
+}
+
+class MainActivity : ComponentActivity() {
+    private val viewModel: MainViewModel by viewModels()
+    private var pendingPayload by mutableStateOf<IncomingSharePayload?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val darkSystemBars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = darkSystemBars, navigationBarStyle = darkSystemBars)
+        if (savedInstanceState == null) {
+            captureIncomingIntent(intent)
+        }
+        setContent {
+            NawvApp(
+                viewModel = viewModel,
+                pendingPayload = pendingPayload,
+                onConsumePayload = { pendingPayload = null }
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureIncomingIntent(intent)
+    }
+
+    private fun captureIncomingIntent(incomingIntent: Intent?) {
+        if (incomingIntent == null) return
+        when (incomingIntent.action) {
+            Intent.ACTION_VIEW -> {
+                val uri = incomingIntent.data ?: return
+                if (isIncomingApkIntent(incomingIntent, uri)) {
+                    pendingPayload = IncomingSharePayload.ApkViewUri(uri)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val streamUri = IntentCompat.getParcelableExtra(
+                    incomingIntent,
+                    Intent.EXTRA_STREAM,
+                    Uri::class.java
+                )
+                if (streamUri != null) {
+                    pendingPayload = IncomingSharePayload.SharedStreamUri(streamUri)
+                    return
+                }
+                val sharedText = incomingIntent.getStringExtra(Intent.EXTRA_TEXT)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                if (sharedText != null) {
+                    pendingPayload = IncomingSharePayload.SharedText(sharedText)
+                }
+            }
+        }
+    }
+
+    private fun isIncomingApkIntent(incomingIntent: Intent, uri: Uri): Boolean {
+        if (incomingIntent.action != Intent.ACTION_VIEW) return false
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "content" && scheme != "file") return false
+        val explicitMime = incomingIntent.type?.lowercase().orEmpty()
+        val resolvedMime = if (explicitMime.isBlank() && scheme == "content") {
+            runCatching { contentResolver.getType(uri)?.lowercase().orEmpty() }.getOrDefault("")
+        } else {
+            explicitMime
+        }
+        if (resolvedMime == "application/vnd.android.package-archive") return true
+        val path = uri.lastPathSegment.orEmpty().ifBlank { uri.path.orEmpty() }
+        return path.endsWith(".apk", ignoreCase = true)
+    }
+}
+
+private enum class RootGate {
+    LOADING,
+    STARTUP_PERMISSIONS,
+    PERMISSION_GUIDE,
+    MAIN
+}
+
+@Composable
+private fun NawvApp(
+    viewModel: MainViewModel = viewModel(),
+    pendingPayload: IncomingSharePayload? = null,
+    onConsumePayload: () -> Unit = {}
+) {
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val activeHomeTab by viewModel.activeHomeTab.collectAsStateWithLifecycle()
+    val byoApkState by viewModel.byoApk.uiState.collectAsStateWithLifecycle()
+    val explorerState by viewModel.localExplorer.uiState.collectAsStateWithLifecycle()
+    val remoteDownloadState by viewModel.remoteDownloadState.collectAsStateWithLifecycle()
+    val prefilledImportUrl by viewModel.prefilledImportUrl.collectAsStateWithLifecycle()
+    val keyBackupState by viewModel.keyBackup.uiState.collectAsStateWithLifecycle()
+    var startupPermissionsDismissed by rememberSaveable { mutableStateOf(false) }
+    var pendingSafBackupPins by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val context = LocalContext.current
+
+    val openGitHubRepo: () -> Unit = {
+        viewModel.openExternalHttpsUrl(NawvConfig.GITHUB_REPO_URL)
+    }
+
+    val backupSavePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val pins = pendingSafBackupPins
+        pendingSafBackupPins = null
+        if (uri != null && pins != null) {
+            viewModel.keyBackup.createEncryptedBackup(
+                pin = pins.first,
+                confirmPin = pins.second,
+                destinationUri = uri
+            )
+        }
+    }
+
+    val openInstallPermissionSettings: () -> Unit = {
+        val opened = runCatching {
+            context.startActivity(viewModel.unknownSourcesIntent())
+        }.isSuccess
+        if (!opened) {
+            runCatching {
+                context.startActivity(viewModel.fallbackAppDetailsIntent())
+            }.onFailure {
+                viewModel.showToast("Open Android Settings → Apps → nawv → Install unknown apps")
+            }
+        }
+    }
+
+    val requestAllFilesAccess: () -> Unit = {
+        val opened = runCatching {
+            context.startActivity(viewModel.localExplorer.storageAccessSettingsIntent())
+        }.isSuccess
+        if (!opened) {
+            runCatching { context.startActivity(viewModel.localExplorer.fallbackAllFilesIntent()) }
+                .onFailure { viewModel.showToast("Open Android Settings → Special app access → All files access") }
+        }
+    }
+
+    LaunchedEffect(viewModel, context) {
+        var activeToast: Toast? = null
+        viewModel.toastEvents.collect { message ->
+            activeToast?.cancel()
+            activeToast = Toast.makeText(context, message, Toast.LENGTH_SHORT).also { it.show() }
+        }
+    }
+
+    LaunchedEffect(uiState.canInstallUnknownApps, explorerState.hasStorageAccess) {
+        if (uiState.canInstallUnknownApps && explorerState.hasStorageAccess) {
+            startupPermissionsDismissed = true
+        }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshPermissionState()
+        viewModel.localExplorer.onPermissionCheckResume()
+    }
+
+    LaunchedEffect(pendingPayload, uiState.settingsLoaded) {
+        val payload = pendingPayload ?: return@LaunchedEffect
+        if (!uiState.settingsLoaded) return@LaunchedEffect
+        onConsumePayload()
+        startupPermissionsDismissed = true
+        when (payload) {
+            is IncomingSharePayload.ApkViewUri -> {
+                viewModel.byoApk.loadApkFromUri(payload.uri, deleteSourceAfterSign = false)
+            }
+            is IncomingSharePayload.SharedStreamUri -> {
+                viewModel.handleSharedFileUri(payload.uri)
+            }
+            is IncomingSharePayload.SharedText -> {
+                viewModel.handleSharedText(payload.text)
+            }
+        }
+    }
+
+    NawvTheme {
+        val gh = LocalGitHubColors.current
+        val backdropBrush = remember(gh) {
+            Brush.verticalGradient(
+                listOf(gh.canvas, gh.canvas, gh.canvasDeep)
+            )
+        }
+
+        val showStartupPermissions = !startupPermissionsDismissed &&
+            (!explorerState.hasStorageAccess || !uiState.canInstallUnknownApps)
+        val rootGate = when {
+            !uiState.settingsLoaded -> RootGate.LOADING
+            showStartupPermissions -> RootGate.STARTUP_PERMISSIONS
+            uiState.showInstallPermissionGuide -> RootGate.PERMISSION_GUIDE
+            else -> RootGate.MAIN
+        }
+
+        if (rootGate == RootGate.MAIN && byoApkState.isOpen) {
+            BringYourOwnApkDrawer(
+                state = byoApkState,
+                keystoreSha256 = uiState.keystoreInfo?.sha256Fingerprint.orEmpty(),
+                hasKeyBackup = keyBackupState.hasBackup,
+                hasStorageAccess = explorerState.hasStorageAccess,
+                onPickApk = { uri -> viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = false) },
+                onPickCustomIcon = viewModel.byoApk::loadCustomIconFromUri,
+                onClearCustomIcon = viewModel.byoApk::clearCustomIcon,
+                onUpdateAppName = viewModel.byoApk::updateAppName,
+                onUpdateApplicationId = viewModel.byoApk::updateApplicationId,
+                onUpdateVersionName = viewModel.byoApk::updateVersionName,
+                onUpdateVersionCode = viewModel.byoApk::updateVersionCode,
+                onToggleResignLocally = viewModel.byoApk::setResignLocally,
+                onClearApk = viewModel.byoApk::clearSelection,
+                onInstall = viewModel.byoApk::patchSignAndInstall,
+                onOpenInstalled = viewModel.byoApk::openInstalledApp,
+                onBackupKey = viewModel.keyBackup::openCreateBackupDialog,
+                onExportSelfApkToShared = {
+                    viewModel.byoApk.exportSignedSelfApkToSharedStorage(
+                        targetDir = viewModel.localExplorer.nawvDownloadDir
+                    )
+                },
+                onExportSelfApkToUri = viewModel.byoApk::exportSignedSelfApkToUri,
+                onUninstallSelf = viewModel.byoApk::launchSelfUninstall,
+                onDismiss = viewModel.byoApk::dismissDrawer
+            )
+        }
+
+        if (rootGate == RootGate.MAIN) {
+            when (keyBackupState.dialogMode) {
+                KeyBackupDialogMode.CREATE_BACKUP -> CreateKeyBackupDialog(
+                    isBusy = keyBackupState.isBusy,
+                    errorMessage = keyBackupState.errorMessage,
+                    hasStorageAccess = explorerState.hasStorageAccess,
+                    onConfirm = { pin, confirmPin ->
+                        viewModel.keyBackup.createEncryptedBackup(pin = pin, confirmPin = confirmPin)
+                    },
+                    onPickLocation = { pin, confirmPin ->
+                        pendingSafBackupPins = pin to confirmPin
+                        backupSavePicker.launch(KeyBackupCrypto.BACKUP_FILE_NAME)
+                    },
+                    onDismiss = viewModel.keyBackup::dismissDialog
+                )
+                KeyBackupDialogMode.RESTORE_BACKUP -> {
+                    val target = keyBackupState.pendingRestoreTarget ?: keyBackupState.detectedBackup
+                    if (target != null) {
+                        RestoreKeyBackupDialog(
+                            target = target,
+                            isBusy = keyBackupState.isBusy,
+                            errorMessage = keyBackupState.errorMessage,
+                            onRestore = viewModel.keyBackup::restoreEncryptedBackup,
+                            onDismiss = viewModel.keyBackup::dismissDialog
+                        )
+                    }
+                }
+                KeyBackupDialogMode.NONE -> Unit
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(backdropBrush)
+        ) {
+            AnimatedContent(
+                targetState = rootGate,
+                transitionSpec = {
+                    val enter = fadeIn(tween(260, easing = FastOutSlowInEasing)) +
+                        scaleIn(tween(280, easing = FastOutSlowInEasing), initialScale = 0.96f)
+                    val exit = fadeOut(tween(200, easing = FastOutSlowInEasing)) +
+                        scaleOut(tween(200, easing = FastOutSlowInEasing), targetScale = 0.96f)
+                    enter togetherWith exit
+                },
+                label = "root_gate_transition",
+                modifier = Modifier.fillMaxSize()
+            ) { gate ->
+                when (gate) {
+                    RootGate.LOADING -> Box(modifier = Modifier.fillMaxSize())
+                    RootGate.STARTUP_PERMISSIONS -> StartupPermissionsScreen(
+                        hasStorageAccess = explorerState.hasStorageAccess,
+                        canInstallUnknownApps = uiState.canInstallUnknownApps,
+                        onRequestAllFilesAccess = requestAllFilesAccess,
+                        onLegacyStoragePermissionResult = viewModel.localExplorer::onLegacyPermissionsResult,
+                        onRequestInstallPermission = openInstallPermissionSettings,
+                        onContinue = { startupPermissionsDismissed = true },
+                        appIcon = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(colorResource(id = R.color.nawv_icon_background)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_launcher_foreground_art),
+                                    contentDescription = stringResource(id = R.string.app_name),
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                    )
+                    RootGate.PERMISSION_GUIDE -> InstallPermissionGuideScreen(
+                        pendingAppName = null,
+                        openedSettings = uiState.installPermissionOpenedSettings,
+                        stillOffHint = uiState.installPermissionStillOffHint,
+                        onOpenSettings = {
+                            viewModel.markInstallPermissionSettingsOpened()
+                            openInstallPermissionSettings()
+                        },
+                        onCheckAgain = {
+                            viewModel.refreshPermissionState(fromManualCheck = true)
+                        },
+                        onDismiss = viewModel::dismissInstallPermissionGuide
+                    )
+                    RootGate.MAIN -> {
+                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                            val useSideRail = maxWidth >= 840.dp
+                            val backdropLayer = rememberGraphicsLayer()
+                            var backdropCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .onGloballyPositioned { backdropCoords = it }
+                                    .then(
+                                        if (!useSideRail) {
+                                            Modifier.drawWithContent {
+                                                backdropLayer.record {
+                                                    drawRect(brush = backdropBrush)
+                                                    this@drawWithContent.drawContent()
+                                                }
+                                                drawLayer(backdropLayer)
+                                            }
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                            ) {
+                                if (useSideRail) {
+                                    NawvAdaptiveNavRail(
+                                        activeTab = activeHomeTab,
+                                        onSelectTab = viewModel::selectHomeTab
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight(),
+                                    contentAlignment = Alignment.TopCenter
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .widthIn(max = 920.dp)
+                                            .fillMaxSize()
+                                            .statusBarsPadding()
+                                    ) {
+                                        val bannerBackup = keyBackupState.detectedBackup
+                                        AnimatedVisibility(
+                                            visible = bannerBackup != null &&
+                                                !keyBackupState.restoreBannerDismissed &&
+                                                !byoApkState.isOpen &&
+                                                keyBackupState.dialogMode == KeyBackupDialogMode.NONE &&
+                                                activeHomeTab != NawvHomeTab.SETTINGS
+                                        ) {
+                                            if (bannerBackup != null) {
+                                                DetectedKeyBackupCard(
+                                                    backup = bannerBackup,
+                                                    onRestoreClick = { viewModel.keyBackup.openRestoreBackupDialog(bannerBackup) },
+                                                    onDeleteClick = viewModel.keyBackup::deleteDetectedBackup,
+                                                    onDismissClick = viewModel.keyBackup::dismissRestoreBanner,
+                                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                                )
+                                            }
+                                        }
+
+                                        AnimatedContent(
+                                            targetState = activeHomeTab,
+                                            transitionSpec = {
+                                                val forward = targetState.ordinal >= initialState.ordinal
+                                                val enter = slideInHorizontally(
+                                                    animationSpec = tween(280, easing = FastOutSlowInEasing)
+                                                ) { width -> if (forward) (width * 0.22f).toInt() else -(width * 0.22f).toInt() } +
+                                                    scaleIn(
+                                                        animationSpec = tween(280, easing = FastOutSlowInEasing),
+                                                        initialScale = 0.93f
+                                                    ) +
+                                                    fadeIn(tween(240, easing = FastOutSlowInEasing))
+
+                                                val exit = slideOutHorizontally(
+                                                    animationSpec = tween(220, easing = FastOutSlowInEasing)
+                                                ) { width -> if (forward) -(width * 0.16f).toInt() else (width * 0.16f).toInt() } +
+                                                    scaleOut(
+                                                        animationSpec = tween(220, easing = FastOutSlowInEasing),
+                                                        targetScale = 0.93f
+                                                    ) +
+                                                    fadeOut(tween(180, easing = FastOutSlowInEasing))
+
+                                                enter togetherWith exit
+                                            },
+                                            label = "home_tab_transition",
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxWidth()
+                                        ) { tab ->
+                                        when (tab) {
+                                            NawvHomeTab.EXPLORE -> ExploreScreen(
+                                                state = explorerState,
+                                                onSelectFolder = viewModel.localExplorer::selectFolder,
+                                                onRequestAllFilesAccess = requestAllFilesAccess,
+                                                onLegacyStoragePermissionResult = viewModel.localExplorer::onLegacyPermissionsResult,
+                                                onExtraFolderGranted = viewModel.localExplorer::onExtraFolderGranted,
+                                                onRemoveExtraFolder = viewModel.localExplorer::removeExtraFolder,
+                                                onSetFilter = viewModel.localExplorer::setFileFilter,
+                                                onSearchQueryChange = viewModel.localExplorer::updateSearchQuery,
+                                                onRefresh = viewModel.localExplorer::refresh,
+                                                onUnzipEntry = viewModel.localExplorer::unzipEntry,
+                                                onOpenApkForSigning = { uri ->
+                                                    viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = true)
+                                                },
+                                                onInstallLocalApkDirectly = viewModel.localExplorer::installLocalApkDirectly,
+                                                onOpenInstalledPackage = viewModel.localExplorer::openInstalledPackage,
+                                                onDeleteInstalledApk = viewModel.localExplorer::deleteInstalledApk,
+                                                onDeleteAllInstalledApks = viewModel.localExplorer::deleteInstalledApks,
+                                                onNotify = viewModel::showToast
+                                            )
+                                            NawvHomeTab.IMPORT -> ImportScreen(
+                                                isExtractingZip = explorerState.isImportingZip,
+                                                remoteDownload = remoteDownloadState,
+                                                prefilledUrl = prefilledImportUrl,
+                                                onConsumePrefilledUrl = viewModel::consumePrefilledImportUrl,
+                                                onPickLocalApk = { uri ->
+                                                    viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = false)
+                                                },
+                                                onImportZipFile = { zipFile, onError ->
+                                                    viewModel.localExplorer.importZipFromFile(
+                                                        zipFile = zipFile,
+                                                        onError = onError,
+                                                        onSuccess = {
+                                                            viewModel.selectHomeTab(NawvHomeTab.EXPLORE)
+                                                        }
+                                                    )
+                                                },
+                                                onDownloadRemoteUrl = viewModel::downloadFromUrl,
+                                                onCancelRemoteDownload = viewModel::cancelRemoteDownload,
+                                                onNotify = viewModel::showToast
+                                            )
+                                            NawvHomeTab.SETTINGS -> InstallerSettingsScreen(
+                                                settings = settings,
+                                                keystoreInfo = uiState.keystoreInfo,
+                                                isRotatingKey = uiState.isRotatingKey,
+                                                canInstallUnknownApps = uiState.canInstallUnknownApps,
+                                                explorerState = explorerState,
+                                                keyBackupState = keyBackupState,
+                                                onToggleAutoSign = viewModel::setAutoSignUnsigned,
+                                                onRotateKey = viewModel::rotateSigningKey,
+                                                onOpenCreateBackup = viewModel.keyBackup::openCreateBackupDialog,
+                                                onOpenRestoreBackup = {
+                                                    viewModel.keyBackup.openRestoreBackupDialog()
+                                                },
+                                                onRestoreBackupFromUri = viewModel.keyBackup::inspectBackupFromUri,
+                                                onDeleteBackup = viewModel.keyBackup::deleteDetectedBackup,
+                                                onOpenGitHub = openGitHubRepo,
+                                                onSetupInstallPermission = openInstallPermissionSettings,
+                                                onRequestAllFilesAccess = requestAllFilesAccess,
+                                                onLegacyStoragePermissionResult = viewModel.localExplorer::onLegacyPermissionsResult,
+                                                onExtraFolderGranted = viewModel.localExplorer::onExtraFolderGranted,
+                                                onRemoveExtraFolder = viewModel.localExplorer::removeExtraFolder,
+                                                onNotify = viewModel::showToast
+                                            )
+                                            NawvHomeTab.INSTALLED -> InstalledScreen(
+                                                onLoadPackages = viewModel::listPackages,
+                                                onExecutePackageAction = { action, onDone ->
+                                                    viewModel.executePackageAction(action) { onDone() }
+                                                },
+                                                onOpenByoApk = viewModel.byoApk::openDrawer,
+                                                onOpenSigningKeys = {
+                                                    viewModel.selectHomeTab(NawvHomeTab.SETTINGS)
+                                                },
+                                                onNotify = viewModel::showToast,
+                                                managedOnly = true,
+                                                showHeaderSettingsIcon = false,
+                                                onExploreClick = { viewModel.selectHomeTab(NawvHomeTab.EXPLORE) },
+                                                onImportClick = { viewModel.selectHomeTab(NawvHomeTab.IMPORT) }
+                                            )
+                                        }
+                                        }
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = !useSideRail,
+                                enter = fadeIn(tween(180)),
+                                exit = fadeOut(tween(140)),
+                                modifier = Modifier.align(Alignment.BottomCenter)
+                            ) {
+                                FloatingIslandBottomBar(
+                                    activeTab = activeHomeTab,
+                                    onSelectTab = viewModel::selectHomeTab,
+                                    backdropLayer = backdropLayer,
+                                    backdropCoordinatesProvider = { backdropCoords }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,77 @@
+// CI-only Gradle init script to configure release signing and version overrides
+// without modifying app/build.gradle.kts signingConfigs.
+allprojects { proj ->
+  proj.pluginManager.withPlugin("com.android.application") {
+    def androidComponents = proj.extensions.findByName("androidComponents")
+    if (androidComponents == null) {
+      return
+    }
+
+    def versionNameProp = proj.findProperty("ciVersionName")
+    def vName = (versionNameProp != null) ? versionNameProp.toString().trim() : ""
+
+    def versionCodeProp = proj.findProperty("ciVersionCode")
+    def vCodeStr = (versionCodeProp != null) ? versionCodeProp.toString().trim() : ""
+    Integer vCode = (vCodeStr ==~ /^\d+$/) ? vCodeStr.toInteger() : null
+    if (vCode != null && vCode < 1) {
+      vCode = null
+    }
+
+    def unsignedProp = proj.findProperty("ciUnsignedRelease")
+    boolean isUnsigned = (unsignedProp != null && unsignedProp.toString().toBoolean())
+
+    def ksPath = proj.findProperty("ciKeystorePath")?.toString()?.trim()
+    def ksStorePass = proj.findProperty("ciStorePassword")?.toString()
+    def ksAlias = proj.findProperty("ciKeyAlias")?.toString()?.trim()
+    def ksKeyPass = proj.findProperty("ciKeyPassword")?.toString()
+
+    if (isUnsigned) {
+      androidComponents.finalizeDsl { ext ->
+        def releaseType = ext.buildTypes.findByName("release")
+        if (releaseType != null) {
+          releaseType.signingConfig = null
+          proj.logger.lifecycle("CI init script: cleared release signingConfig in finalizeDsl for ${proj.path}.")
+        }
+        def releaseSigning = ext.signingConfigs.findByName("release")
+        if (releaseSigning != null) {
+          releaseSigning.storeFile = null
+          releaseSigning.storePassword = null
+          releaseSigning.keyAlias = null
+          releaseSigning.keyPassword = null
+        }
+      }
+    } else if (ksPath != null && !ksPath.isEmpty()) {
+      androidComponents.finalizeDsl { ext ->
+        def releaseSigning = ext.signingConfigs.findByName("release")
+        if (releaseSigning != null) {
+          releaseSigning.storeFile = proj.rootProject.file(ksPath)
+          if (ksStorePass != null) releaseSigning.storePassword = ksStorePass
+          if (ksAlias != null && !ksAlias.isEmpty()) releaseSigning.keyAlias = ksAlias
+          if (ksKeyPass != null) releaseSigning.keyPassword = ksKeyPass
+          proj.logger.lifecycle("CI init script: configured signed release signingConfig for ${proj.path} (alias=${releaseSigning.keyAlias}).")
+        }
+        def releaseType = ext.buildTypes.findByName("release")
+        if (releaseType != null && releaseSigning != null) {
+          releaseType.signingConfig = releaseSigning
+        }
+      }
+    }
+
+    if (!vName.isEmpty() || vCode != null) {
+      androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+        variant.outputs.each { output ->
+          if (!vName.isEmpty()) {
+            output.versionName.set(vName)
+          }
+          if (vCode != null) {
+            output.versionCode.set(vCode)
+          }
+        }
+      }
+      proj.logger.lifecycle(
+        "CI init script: configured variant version override for ${proj.path} " +
+        "(versionName=${vName ?: 'unchanged'}, versionCode=${vCode ?: 'unchanged'})."
+      )
+    }
+  }
+}

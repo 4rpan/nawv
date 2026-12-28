@@ -1,0 +1,393 @@
+name: Android Release CD
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v1.0.0 or 1.0.0). Required unless Skip Release is enabled."
+        required: false
+        type: string
+        default: ""
+      run_tests:
+        description: "Run unit tests (testDebugUnitTest)"
+        required: false
+        type: boolean
+        default: false
+      build_debug:
+        description: "Build debug APK (with generated keystore)"
+        required: false
+        type: boolean
+        default: false
+      skip_release:
+        description: "Skip Release (do not assemble or publish the signed release APK)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate Inputs
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+    steps:
+      - name: Validate inputs and compute version metadata
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          SKIP_RELEASE: ${{ inputs.skip_release }}
+          RUN_TESTS: ${{ inputs.run_tests }}
+          BUILD_DEBUG: ${{ inputs.build_debug }}
+        run: |
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            VERSION_RAW="$REF_NAME"
+            SKIP_RELEASE="false"
+          else
+            VERSION_RAW="$(echo "$INPUT_VERSION" | xargs)"
+          fi
+
+          if [[ "$SKIP_RELEASE" == "true" ]]; then
+            echo "Skip Release is enabled; release APK will not be assembled or published."
+            if [[ "$RUN_TESTS" != "true" && "$BUILD_DEBUG" != "true" ]]; then
+              echo "::warning::Skip Release is enabled and both Run Tests and Build Debug are false; nothing to build."
+            fi
+          else
+            if [[ -z "$VERSION_RAW" ]]; then
+              echo "::error::Release version input is required when Skip Release is false."
+              exit 1
+            fi
+          fi
+
+          if [[ -n "$VERSION_RAW" && ! "$VERSION_RAW" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "::error::Release version contains unsupported characters: '$VERSION_RAW'"
+            exit 1
+          fi
+
+          RELEASE_TAG="$VERSION_RAW"
+          VERSION_NAME="${VERSION_RAW#v}"
+          VERSION_CODE=""
+
+          if [[ "$VERSION_NAME" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            COMPUTED=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
+            if (( COMPUTED >= 1 && COMPUTED <= 2100000000 )); then
+              VERSION_CODE="$COMPUTED"
+            fi
+          fi
+
+          {
+            echo "release_tag=$RELEASE_TAG"
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Unit Tests
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && inputs.run_tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Use preinstalled JDK 21 & Android SDK
+        shell: bash
+        run: |
+          if [[ -n "${JAVA_HOME_21_X64:-}" ]]; then
+            echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          fi
+          chmod +x ./gradlew
+
+      - name: Cache Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: "**/build/reports/tests/**"
+          if-no-files-found: ignore
+
+  build-debug:
+    name: Build Debug APK
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && inputs.build_debug
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Use preinstalled JDK 21 & Android SDK
+        shell: bash
+        run: |
+          if [[ -n "${JAVA_HOME_21_X64:-}" ]]; then
+            echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          fi
+          chmod +x ./gradlew
+
+      - name: Cache Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare debug keystore
+        shell: bash
+        run: |
+          if [[ ! -f debug.keystore && -s debug.keystore.base64 ]]; then
+            base64 -d debug.keystore.base64 > debug.keystore || rm -f debug.keystore
+          fi
+          if [[ ! -f debug.keystore ]]; then
+            keytool -genkeypair \
+              -v \
+              -keystore debug.keystore \
+              -storetype PKCS12 \
+              -alias androiddebugkey \
+              -storepass android \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Build debug APK
+        id: build
+        shell: bash
+        env:
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+        run: |
+          GRADLE_ARGS=(--stacktrace)
+          if [[ -n "$VERSION_NAME" ]]; then
+            GRADLE_ARGS+=(--init-script .github/gradle/ci-release.init.gradle)
+            GRADLE_ARGS+=("-PciVersionName=${VERSION_NAME}")
+          fi
+          if [[ -n "$VERSION_CODE" ]]; then
+            GRADLE_ARGS+=("-PciVersionCode=${VERSION_CODE}")
+          fi
+
+          ./gradlew :app:assembleDebug "${GRADLE_ARGS[@]}"
+
+          DEBUG_APK="$(find app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)"
+          if [[ -z "$DEBUG_APK" ]]; then
+            echo "::error::Could not find built debug APK under app/build/outputs/apk/debug."
+            exit 1
+          fi
+
+          if [[ -n "$VERSION_NAME" ]]; then
+            OUT_APK="app/build/outputs/apk/debug/nawv-${VERSION_NAME}-debug.apk"
+          else
+            OUT_APK="app/build/outputs/apk/debug/nawv-debug.apk"
+          fi
+          if [[ "$DEBUG_APK" != "$OUT_APK" ]]; then
+            cp "$DEBUG_APK" "$OUT_APK"
+          fi
+          echo "debug_apk=$OUT_APK" >> "$GITHUB_OUTPUT"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-apk
+          path: ${{ steps.build.outputs.debug_apk }}
+          if-no-files-found: error
+
+  build-release:
+    name: Build Signed Release APK
+    needs: prepare
+    if: github.event_name == 'push' || !inputs.skip_release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Use preinstalled JDK 21 & Android SDK
+        shell: bash
+        run: |
+          if [[ -n "${JAVA_HOME_21_X64:-}" ]]; then
+            echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          fi
+          chmod +x ./gradlew
+
+      - name: Cache Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare release signing keystore
+        id: keystore
+        shell: bash
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          KS_FILE="ci-release.keystore"
+          if [[ -n "$SECRET_KEYSTORE_B64" && -n "$SECRET_STORE_PASS" && -n "$SECRET_KEY_ALIAS" && -n "$SECRET_KEY_PASS" ]]; then
+            echo "Using repository signing secrets."
+            printf '%s' "$SECRET_KEYSTORE_B64" | base64 -d > "$KS_FILE"
+            {
+              echo "ks_path=$KS_FILE"
+              echo "ks_store_pass=$SECRET_STORE_PASS"
+              echo "ks_alias=$SECRET_KEY_ALIAS"
+              echo "ks_key_pass=$SECRET_KEY_PASS"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "No release signing secrets set; signing with debug keystore for installable release APK."
+            USED_REPO_DEBUG=false
+            if [[ -s debug.keystore.base64 ]]; then
+              if base64 -d debug.keystore.base64 > "$KS_FILE" 2>/dev/null && \
+                 keytool -list -keystore "$KS_FILE" -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+                USED_REPO_DEBUG=true
+                echo "Decoded repository debug.keystore.base64."
+              else
+                rm -f "$KS_FILE"
+              fi
+            fi
+            if [[ "$USED_REPO_DEBUG" != "true" ]]; then
+              keytool -genkeypair \
+                -v \
+                -keystore "$KS_FILE" \
+                -storetype PKCS12 \
+                -alias androiddebugkey \
+                -storepass android \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            {
+              echo "ks_path=$KS_FILE"
+              echo "ks_store_pass=android"
+              echo "ks_alias=androiddebugkey"
+              echo "ks_key_pass=android"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build & verify signed release APK & checksum
+        id: build
+        shell: bash
+        env:
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          KS_PATH: ${{ steps.keystore.outputs.ks_path }}
+          KS_STORE_PASS: ${{ steps.keystore.outputs.ks_store_pass }}
+          KS_ALIAS: ${{ steps.keystore.outputs.ks_alias }}
+          KS_KEY_PASS: ${{ steps.keystore.outputs.ks_key_pass }}
+        run: |
+          GRADLE_ARGS=(
+            --init-script .github/gradle/ci-release.init.gradle
+            "-PciKeystorePath=${KS_PATH}"
+            "-PciStorePassword=${KS_STORE_PASS}"
+            "-PciKeyAlias=${KS_ALIAS}"
+            "-PciKeyPassword=${KS_KEY_PASS}"
+            "-PciVersionName=${VERSION_NAME}"
+            --stacktrace
+          )
+          if [[ -n "$VERSION_CODE" ]]; then
+            GRADLE_ARGS+=("-PciVersionCode=${VERSION_CODE}")
+          fi
+
+          ./gradlew :app:assembleRelease "${GRADLE_ARGS[@]}"
+
+          RELEASE_APK="$(find app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -n 1)"
+          if [[ -z "$RELEASE_APK" ]]; then
+            echo "::error::Could not find built signed release APK under app/build/outputs/apk/release."
+            exit 1
+          fi
+
+          OUT_APK="app/build/outputs/apk/release/nawv-${VERSION_NAME}.apk"
+          if [[ "$RELEASE_APK" != "$OUT_APK" ]]; then
+            cp "$RELEASE_APK" "$OUT_APK"
+          fi
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          APKSIGNER=""
+          if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/build-tools" ]]; then
+            APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -n "$APKSIGNER" ]]; then
+            echo "Verifying APK signature with $APKSIGNER"
+            "$APKSIGNER" verify --print-certs "$OUT_APK"
+          fi
+
+          APK_NAME="$(basename "$OUT_APK")"
+          (
+            cd "$(dirname "$OUT_APK")"
+            sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
+          )
+          rm -f "$KS_PATH" ci-release.keystore
+          echo "artifact_dir=$(dirname "$OUT_APK")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-release-apk-${{ needs.prepare.outputs.version_name }}
+          path: |
+            ${{ steps.build.outputs.artifact_dir }}/nawv-${{ needs.prepare.outputs.version_name }}.apk
+            ${{ steps.build.outputs.artifact_dir }}/nawv-${{ needs.prepare.outputs.version_name }}.apk.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-release, test]
+    if: >-
+      always() &&
+      (github.event_name == 'push' || !inputs.skip_release) &&
+      needs.prepare.result == 'success' &&
+      needs.build-release.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download signed release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-release-apk-${{ needs.prepare.outputs.version_name }}
+          path: release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+        shell: bash
+        run: |
+          RELEASE_APK="release-assets/nawv-${VERSION_NAME}.apk"
+          CHECKSUM_FILE="${RELEASE_APK}.sha256"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; replacing assets."
+            gh release upload "$RELEASE_TAG" "$RELEASE_APK" "$CHECKSUM_FILE" --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "$RELEASE_APK" \
+              "$CHECKSUM_FILE" \
+              --title "Release $RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --generate-notes
+          fi

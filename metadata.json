@@ -1,0 +1,6 @@
+{
+  "name": "nawv - APK signer & installer.",
+  "description": "Ship your vibe coded apps with ease. Sign, Install, Update! Local V3 APK signing, ZIP extraction, and sideloading utility.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
