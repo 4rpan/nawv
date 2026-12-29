@@ -76,7 +76,7 @@ class ApkSignManager(private val context: Context) {
             alias = material.credentials.keyAlias
         )
         cachedDistinctPasswordsSupported = supported
-        supported
+        return supported
     }
 
     private fun probeDistinctPasswordsSupported(
@@ -137,7 +137,7 @@ class ApkSignManager(private val context: Context) {
         val material = loadOrCreateKeyMaterial()
         val rawBytes = keystoreFile.readBytes()
         try {
-            SigningSecretsBundle.fromRawKeystore(rawBytes, material.credentials)
+            return SigningSecretsBundle.fromRawKeystore(rawBytes, material.credentials)
         } finally {
             Arrays.fill(rawBytes, 0.toByte())
         }
@@ -485,7 +485,7 @@ class ApkSignManager(private val context: Context) {
 
     private suspend fun <T> withKeystoreLock(block: () -> T): T =
         withContext(Dispatchers.IO) {
-            keystoreOperationsMutex.withLock(block)
+            keystoreOperationsMutex.withLock(action = block)
         }
 
     private fun Throwable.hasOutOfMemoryCause(): Boolean {
