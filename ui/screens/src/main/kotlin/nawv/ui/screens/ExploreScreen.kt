@@ -72,12 +72,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import nawv.data.model.ErrorReport
 import nawv.ui.ExploreFileFilter
 import nawv.ui.ExploreFolder
 import nawv.ui.ExploreFolderKind
 import nawv.ui.LocalArchiveEntry
 import nawv.ui.LocalEntryType
 import nawv.ui.LocalExplorerUiState
+import nawv.ui.components.ErrorReportBanner
 import nawv.ui.components.GitHubPrimaryButton
 import nawv.ui.theme.LocalGitHubColors
 import nawv.ui.theme.MonoDetailStyle
@@ -491,14 +493,13 @@ fun ExploreScreen(
         }
 
         state.errorMessage?.let { err ->
-            Text(
-                text = err,
-                style = MaterialTheme.typography.bodySmall,
-                color = gh.danger,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(gh.dangerTint)
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ErrorReportBanner(
+                report = ErrorReport.fromMessage(
+                    message = err,
+                    stage = "explore"
+                ),
+                onNotify = onNotify,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
             )
         }
 

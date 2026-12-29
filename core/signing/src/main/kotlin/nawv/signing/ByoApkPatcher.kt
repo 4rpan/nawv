@@ -2,9 +2,12 @@ package nawv.signing
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -79,15 +82,30 @@ object ByoApkPatcher {
     private const val AXML_MAGIC = 0x00080003
     private const val RES_STRING_POOL_TYPE = 0x0001
     private const val STRING_POOL_UTF8_FLAG = 1 shl 8
+    private const val STREAM_BUFFER_SIZE = 64 * 1024
+    private const val MAX_MANIFEST_BYTES = 16L * 1024L * 1024L
+    private const val MAX_ICON_ENTRY_BYTES = 4L * 1024L * 1024L
 
     fun isValidPackageId(value: String): Boolean = PACKAGE_ID_REGEX.matches(value.trim())
 
     /**
-     * Scales and encodes an image byte array into a square launcher icon PNG.
+     * Two-pass downsampling decoder from a stream supplier so large camera photos
+     * are never loaded whole into RAM before scaling into a square launcher icon PNG.
      */
-    fun normalizeCustomIconToPng(rawImageBytes: ByteArray, sizePx: Int = 192): ByteArray? {
-        if (rawImageBytes.isEmpty()) return null
-        val decoded = BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size) ?: return null
+    fun normalizeCustomIconStream(openStream: () -> InputStream?, sizePx: Int = 192): ByteArray? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val boundsOpened = openStream()?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+            true
+        } ?: return null
+        if (!boundsOpened || bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, sizePx * 2, sizePx * 2)
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = openStream()?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
         val scaled = if (decoded.width == sizePx && decoded.height == sizePx) {
             decoded
         } else {
@@ -103,9 +121,51 @@ object ByoApkPatcher {
     }
 
     /**
+     * Scales and encodes an image byte array into a square launcher icon PNG using downsampling.
+     */
+    fun normalizeCustomIconToPng(rawImageBytes: ByteArray, sizePx: Int = 192): ByteArray? {
+        if (rawImageBytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, sizePx * 2, sizePx * 2)
+        }
+        val decoded = BitmapFactory.decodeByteArray(rawImageBytes, 0, rawImageBytes.size, decodeOpts) ?: return null
+        val scaled = if (decoded.width == sizePx && decoded.height == sizePx) {
+            decoded
+        } else {
+            Bitmap.createScaledBitmap(decoded, sizePx, sizePx, true)
+        }
+        return ByteArrayOutputStream().use { baos ->
+            scaled.compress(Bitmap.CompressFormat.PNG, 100, baos)
+            baos.toByteArray()
+        }.also {
+            if (scaled !== decoded) scaled.recycle()
+            decoded.recycle()
+        }
+    }
+
+    private fun computeInSampleSize(width: Int, height: Int, reqWidth: Int, reqHeight: Int): Int {
+        var inSampleSize = 1
+        if (height > reqHeight || width > reqWidth) {
+            var halfHeight = height / 2
+            var halfWidth = width / 2
+            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    /**
      * Patches the input APK with edited metadata (`applicationId`, `versionName`, `appName`,
      * custom launcher icon PNGs), writes [OVERRIDES_ASSET_PATH], strips old signature files,
-     * and V2/V3-signs locally via [signManager].
+     * and V3-signs locally via [signManager].
+     *
+     * Uses constant-memory 64 KB buffered streaming for all unchanged entries, and bypasses
+     * ZIP rewriting completely when no metadata or icon edits are requested.
      */
     suspend fun patchAndSign(
         signManager: ApkSignManager,
@@ -120,10 +180,7 @@ object ByoApkPatcher {
             "Application ID must look like com.company.app (letters, digits, underscores, dot-separated)."
         }
 
-        val tempPatched = File(
-            outputSignedApk.parentFile ?: inputApk.parentFile,
-            "${outputSignedApk.nameWithoutExtension}.byo.tmp.apk"
-        )
+        val workParent = outputSignedApk.parentFile ?: inputApk.parentFile
         outputSignedApk.parentFile?.mkdirs()
 
         val replacements = linkedMapOf<String, String>()
@@ -147,17 +204,17 @@ object ByoApkPatcher {
             null
         }
 
-        var manifestPatched = false
-        var iconsReplaced = 0
-        val customIconBitmap = config.customIconPngBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        }
+        val hasCustomIcon = config.customIconPngBytes != null && config.customIconPngBytes.isNotEmpty()
+        val hasChanges = replacements.isNotEmpty() || versionCodeTarget != null || hasCustomIcon
 
-        val hasChanges = replacements.isNotEmpty() || versionCodeTarget != null || customIconBitmap != null
         if (!config.resignLocally && !hasChanges) {
-            customIconBitmap?.recycle()
-            if (inputApk.absolutePath != outputSignedApk.absolutePath) {
-                inputApk.copyTo(outputSignedApk, overwrite = true)
+            if (inputApk.canonicalPath != outputSignedApk.canonicalPath) {
+                FileInputStream(inputApk).use { input ->
+                    FileOutputStream(outputSignedApk).use { output ->
+                        input.copyTo(output, bufferSize = STREAM_BUFFER_SIZE)
+                        output.fd.sync()
+                    }
+                }
             }
             return@withContext ByoApkPatchReport(
                 outputApk = outputSignedApk,
@@ -169,51 +226,94 @@ object ByoApkPatcher {
             )
         }
 
+        // Fast O(1)-memory path: when no metadata or icon edits exist, sign directly on disk
+        // without decompressing or re-packing any APK entries.
+        if (!hasChanges) {
+            val signOutcome = signManager.signApkIfNeeded(
+                inputApk = inputApk,
+                signedOutputApk = outputSignedApk,
+                autoSignUnsigned = true,
+                forceResign = config.resignLocally
+            )
+            val modeNote = if (signOutcome.usedStreamingFallback) {
+                "Locally signed (V3 · low-memory mode)"
+            } else if (signOutcome.wasSignedLocally) {
+                "Locally signed (V3)"
+            } else {
+                "Ready to install"
+            }
+            return@withContext ByoApkPatchReport(
+                outputApk = signOutcome.outputApk,
+                wasSignedLocally = signOutcome.wasSignedLocally,
+                sha256Fingerprint = signOutcome.sha256Fingerprint,
+                manifestPatched = false,
+                iconsReplaced = 0,
+                note = modeNote
+            )
+        }
+
+        val tempPatched = File(workParent, "${outputSignedApk.nameWithoutExtension}.byo.tmp.apk")
+        val tempCrcFile = File(workParent, "${outputSignedApk.nameWithoutExtension}.entry.tmp")
+        var manifestPatched = false
+        var iconsReplaced = 0
+        val customIconBitmap = config.customIconPngBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+        val copyBuffer = ByteArray(STREAM_BUFFER_SIZE)
+
         try {
             ZipFile(inputApk).use { zipIn ->
-                ZipOutputStream(FileOutputStream(tempPatched)).use { zipOut ->
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(tempPatched), STREAM_BUFFER_SIZE)).use { zipOut ->
                     val entries = zipIn.entries()
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
                         val name = entry.name
-                        if (shouldStripEntry(name, config.resignLocally || replacements.isNotEmpty() || versionCodeTarget != null || customIconBitmap != null)) {
+                        if (shouldStripEntry(name, true)) {
                             continue
                         }
 
-                        var data = zipIn.getInputStream(entry).use { it.readBytes() }
-                        var forceStored = entry.method == ZipEntry.STORED
+                        val forceStored = entry.method == ZipEntry.STORED
+                        val shouldTryPatchManifest =
+                            name == "AndroidManifest.xml" &&
+                                (replacements.isNotEmpty() || versionCodeTarget != null) &&
+                                (entry.size < 0L || entry.size <= MAX_MANIFEST_BYTES)
+                        val shouldTryReplaceIcon =
+                            customIconBitmap != null &&
+                                isReplaceableLauncherIcon(name) &&
+                                (entry.size < 0L || entry.size <= MAX_ICON_ENTRY_BYTES)
 
-                        if (name == "AndroidManifest.xml" && (replacements.isNotEmpty() || versionCodeTarget != null)) {
-                            val rewritten = runCatching {
-                                patchAxmlStrings(data, replacements, versionCodeTarget)
-                            }.getOrNull()
-                            if (rewritten != null) {
-                                data = rewritten
-                                manifestPatched = true
-                            }
-                        } else if (customIconBitmap != null && isReplaceableLauncherIcon(name)) {
-                            val replacedPng = scaleBitmapToMatch(customIconBitmap, data, name)
-                            if (replacedPng != null) {
-                                data = replacedPng
-                                iconsReplaced++
-                                // Keep resources.arsc alignment intact; PNGs can stay stored or deflated matching original
+                        if (shouldTryPatchManifest || shouldTryReplaceIcon) {
+                            var data = readEntryWithLimit(zipIn, entry, if (shouldTryPatchManifest) MAX_MANIFEST_BYTES else MAX_ICON_ENTRY_BYTES, copyBuffer)
+                            if (data != null) {
+                                if (shouldTryPatchManifest) {
+                                    val rewritten = runCatching {
+                                        patchAxmlStrings(data, replacements, versionCodeTarget)
+                                    }.getOrNull()
+                                    if (rewritten != null) {
+                                        data = rewritten
+                                        manifestPatched = true
+                                    }
+                                } else if (shouldTryReplaceIcon && customIconBitmap != null) {
+                                    val replacedPng = scaleBitmapToMatch(customIconBitmap, data, name)
+                                    if (replacedPng != null) {
+                                        data = replacedPng
+                                        iconsReplaced++
+                                    }
+                                }
+                                writeBufferedZipEntry(zipOut, name, entry.time, forceStored, data)
+                                continue
                             }
                         }
 
-                        val outEntry = ZipEntry(name).apply {
-                            time = entry.time
-                            if (forceStored) {
-                                method = ZipEntry.STORED
-                                size = data.size.toLong()
-                                compressedSize = data.size.toLong()
-                                crc = computeCrc32(data)
-                            } else {
-                                method = ZipEntry.DEFLATED
-                            }
-                        }
-                        zipOut.putNextEntry(outEntry)
-                        zipOut.write(data)
-                        zipOut.closeEntry()
+                        // Constant-memory streaming path for all other entries (.so, .dex, resources.arsc, assets, etc.)
+                        streamZipEntry(
+                            zipIn = zipIn,
+                            entry = entry,
+                            zipOut = zipOut,
+                            forceStored = forceStored,
+                            copyBuffer = copyBuffer,
+                            tempCrcFile = tempCrcFile
+                        )
                     }
 
                     val overridesBytes = config.toOverridesJson().toByteArray(StandardCharsets.UTF_8)
@@ -226,6 +326,9 @@ object ByoApkPatcher {
                     zipOut.closeEntry()
                 }
             }
+
+            // Release custom icon bitmap before signing to free heap immediately.
+            customIconBitmap?.recycle()
 
             val signOutcome = signManager.signApkIfNeeded(
                 inputApk = tempPatched,
@@ -240,7 +343,8 @@ object ByoApkPatcher {
                     add("Manifest kept original (override JSON embedded)")
                 }
                 if (iconsReplaced > 0) add("$iconsReplaced launcher icon(s) updated")
-                if (signOutcome.wasSignedLocally) add("Locally signed (V3)")
+                if (signOutcome.usedStreamingFallback) add("Locally signed (V3 · low-memory mode)")
+                else if (signOutcome.wasSignedLocally) add("Locally signed (V3)")
             }.joinToString(" · ").ifBlank { "Ready to install" }
 
             ByoApkPatchReport(
@@ -252,10 +356,135 @@ object ByoApkPatcher {
                 note = note
             )
         } finally {
-            customIconBitmap?.recycle()
+            if (customIconBitmap != null && !customIconBitmap.isRecycled) {
+                customIconBitmap.recycle()
+            }
+            if (tempCrcFile.exists()) {
+                tempCrcFile.delete()
+            }
             if (tempPatched.exists()) {
                 tempPatched.delete()
             }
+        }
+    }
+
+    private fun readEntryWithLimit(
+        zipIn: ZipFile,
+        entry: ZipEntry,
+        maxBytes: Long,
+        buffer: ByteArray
+    ): ByteArray? {
+        val baos = ByteArrayOutputStream()
+        var total = 0L
+        zipIn.getInputStream(entry).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) return null
+                baos.write(buffer, 0, read)
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    private fun writeBufferedZipEntry(
+        zipOut: ZipOutputStream,
+        name: String,
+        timeMillis: Long,
+        forceStored: Boolean,
+        data: ByteArray
+    ) {
+        val outEntry = ZipEntry(name).apply {
+            time = timeMillis
+            if (forceStored) {
+                method = ZipEntry.STORED
+                size = data.size.toLong()
+                compressedSize = data.size.toLong()
+                crc = computeCrc32(data)
+            } else {
+                method = ZipEntry.DEFLATED
+            }
+        }
+        zipOut.putNextEntry(outEntry)
+        zipOut.write(data)
+        zipOut.closeEntry()
+    }
+
+    private fun streamZipEntry(
+        zipIn: ZipFile,
+        entry: ZipEntry,
+        zipOut: ZipOutputStream,
+        forceStored: Boolean,
+        copyBuffer: ByteArray,
+        tempCrcFile: File
+    ) {
+        if (forceStored) {
+            val hasKnownMeta = entry.size >= 0L && entry.crc >= 0L
+            if (hasKnownMeta) {
+                val outEntry = ZipEntry(entry.name).apply {
+                    time = entry.time
+                    method = ZipEntry.STORED
+                    size = entry.size
+                    compressedSize = entry.size
+                    crc = entry.crc
+                }
+                zipOut.putNextEntry(outEntry)
+                zipIn.getInputStream(entry).use { input ->
+                    copyStreamWithBuffer(input, zipOut, copyBuffer)
+                }
+                zipOut.closeEntry()
+            } else {
+                // Unknown size/CRC on a STORED entry: compute in a single temp-file pass (O(1) RAM).
+                val crc = CRC32()
+                var totalBytes = 0L
+                zipIn.getInputStream(entry).use { input ->
+                    FileOutputStream(tempCrcFile).use { tempOut ->
+                        while (true) {
+                            val read = input.read(copyBuffer)
+                            if (read <= 0) break
+                            crc.update(copyBuffer, 0, read)
+                            tempOut.write(copyBuffer, 0, read)
+                            totalBytes += read
+                        }
+                    }
+                }
+                val outEntry = ZipEntry(entry.name).apply {
+                    time = entry.time
+                    method = ZipEntry.STORED
+                    size = totalBytes
+                    compressedSize = totalBytes
+                    this.crc = crc.value
+                }
+                zipOut.putNextEntry(outEntry)
+                FileInputStream(tempCrcFile).use { tempIn ->
+                    copyStreamWithBuffer(tempIn, zipOut, copyBuffer)
+                }
+                zipOut.closeEntry()
+                tempCrcFile.delete()
+            }
+        } else {
+            val outEntry = ZipEntry(entry.name).apply {
+                time = entry.time
+                method = ZipEntry.DEFLATED
+            }
+            zipOut.putNextEntry(outEntry)
+            zipIn.getInputStream(entry).use { input ->
+                copyStreamWithBuffer(input, zipOut, copyBuffer)
+            }
+            zipOut.closeEntry()
+        }
+    }
+
+    private fun copyStreamWithBuffer(
+        input: InputStream,
+        output: java.io.OutputStream,
+        buffer: ByteArray
+    ) {
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            output.write(buffer, 0, read)
         }
     }
 

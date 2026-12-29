@@ -82,10 +82,20 @@ data class SavedGitHubRepo(
     val lastAssetName: String = "",
     val lastAssetSizeBytes: Long = 0L,
     val lastPublishedAt: String = "",
-    val addedAtMillis: Long = 0L
+    val addedAtMillis: Long = 0L,
+    val lastCheckedAtMillis: Long = 0L,
+    val downloadedTagName: String = ""
 ) {
     val fullName: String get() = "$owner/$repo"
     val storageKey: String get() = "${owner.lowercase()}/${repo.lowercase()}"
+    val hasUpdateAvailable: Boolean
+        get() = downloadedTagName.isNotBlank() &&
+            lastTagName.isNotBlank() &&
+            !downloadedTagName.equals(lastTagName, ignoreCase = true)
+    val isUpToDate: Boolean
+        get() = downloadedTagName.isNotBlank() &&
+            lastTagName.isNotBlank() &&
+            downloadedTagName.equals(lastTagName, ignoreCase = true)
 
     fun encode(): String {
         // Tab-delimited, sanitized so values cannot inject separators or newlines.
@@ -97,11 +107,65 @@ data class SavedGitHubRepo(
             clean(lastAssetName),
             lastAssetSizeBytes.coerceAtLeast(0L).toString(),
             clean(lastPublishedAt),
-            addedAtMillis.coerceAtLeast(0L).toString()
+            addedAtMillis.coerceAtLeast(0L).toString(),
+            lastCheckedAtMillis.coerceAtLeast(0L).toString(),
+            clean(downloadedTagName)
         ).joinToString("\t")
     }
 
     companion object {
+        fun defaultNawv(addedAtMillis: Long = 0L): SavedGitHubRepo = SavedGitHubRepo(
+            owner = NawvConfig.DEFAULT_GITHUB_OWNER,
+            repo = NawvConfig.DEFAULT_GITHUB_REPO,
+            addedAtMillis = addedAtMillis
+        )
+
+        fun debugSeedRepos(nowMillis: Long = System.currentTimeMillis()): List<SavedGitHubRepo> {
+            val hour = 3_600_000L
+            val day = 24L * hour
+            return listOf(
+                SavedGitHubRepo(
+                    owner = NawvConfig.DEFAULT_GITHUB_OWNER,
+                    repo = NawvConfig.DEFAULT_GITHUB_REPO,
+                    lastTagName = "v1.4.0",
+                    lastAssetName = "nawv-v1.4.0-arm64-v8a.apk",
+                    lastAssetSizeBytes = 14_820_000L,
+                    lastPublishedAt = formatIsoUtc(nowMillis - 2 * hour),
+                    addedAtMillis = nowMillis - 30 * day,
+                    lastCheckedAtMillis = nowMillis - 12 * 60_000L,
+                    downloadedTagName = "v1.3.2"
+                ),
+                SavedGitHubRepo(
+                    owner = "ReVanced",
+                    repo = "revanced-manager",
+                    lastTagName = "v1.23.1",
+                    lastAssetName = "revanced-manager-v1.23.1.apk",
+                    lastAssetSizeBytes = 32_400_000L,
+                    lastPublishedAt = formatIsoUtc(nowMillis - 5 * day),
+                    addedAtMillis = nowMillis - 14 * day,
+                    lastCheckedAtMillis = nowMillis - 2 * hour,
+                    downloadedTagName = "v1.23.1"
+                ),
+                SavedGitHubRepo(
+                    owner = "ImranR98",
+                    repo = "Obtainium",
+                    lastTagName = "v1.1.40",
+                    lastAssetName = "app-release.apk",
+                    lastAssetSizeBytes = 24_900_000L,
+                    lastPublishedAt = formatIsoUtc(nowMillis - 1 * day),
+                    addedAtMillis = nowMillis - 7 * day,
+                    lastCheckedAtMillis = nowMillis - 35 * 60_000L,
+                    downloadedTagName = ""
+                )
+            )
+        }
+
+        private fun formatIsoUtc(epochMillis: Long): String {
+            val fmt = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US)
+            fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+            return fmt.format(java.util.Date(epochMillis))
+        }
+
         fun decode(raw: String): SavedGitHubRepo? {
             val parts = raw.split('\t')
             if (parts.size < 2) return null
@@ -113,7 +177,9 @@ data class SavedGitHubRepo(
                 lastAssetName = parts.getOrNull(3).orEmpty(),
                 lastAssetSizeBytes = parts.getOrNull(4)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
                 lastPublishedAt = parts.getOrNull(5).orEmpty(),
-                addedAtMillis = parts.getOrNull(6)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                addedAtMillis = parts.getOrNull(6)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                lastCheckedAtMillis = parts.getOrNull(7)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                downloadedTagName = parts.getOrNull(8).orEmpty()
             )
         }
     }

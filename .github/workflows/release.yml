@@ -245,7 +245,16 @@ jobs:
           KS_FILE="ci-release.keystore"
           if [[ -n "$SECRET_KEYSTORE_B64" && -n "$SECRET_STORE_PASS" && -n "$SECRET_KEY_ALIAS" && -n "$SECRET_KEY_PASS" ]]; then
             echo "Using repository signing secrets."
-            printf '%s' "$SECRET_KEYSTORE_B64" | base64 -d > "$KS_FILE"
+            if ! printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_FILE"; then
+              echo "::error::Failed to decode SIGNING_KEYSTORE_BASE64 secret."
+              rm -f "$KS_FILE"
+              exit 1
+            fi
+            if ! keytool -list -keystore "$KS_FILE" -storepass "$SECRET_STORE_PASS" -alias "$SECRET_KEY_ALIAS" >/dev/null 2>&1; then
+              echo "::error::SIGNING_KEYSTORE_BASE64 could not be opened with the provided SIGNING_STORE_PASSWORD / SIGNING_KEY_ALIAS."
+              rm -f "$KS_FILE"
+              exit 1
+            fi
             {
               echo "ks_path=$KS_FILE"
               echo "ks_store_pass=$SECRET_STORE_PASS"

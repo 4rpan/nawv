@@ -12,6 +12,7 @@ import nawv.appops.PackageAction
 import nawv.appops.PackageActionResult
 import nawv.appops.PackageController
 import nawv.appops.PackageScope
+import nawv.data.local.DownloadedFileRecord
 import nawv.data.local.NawvSettings
 import nawv.data.local.SettingsDataStore
 import nawv.data.model.GitHubLatestRelease
@@ -25,6 +26,7 @@ import nawv.installer.InstallEventBus
 import nawv.installer.InstallSessionResult
 import nawv.signing.ApkSignManager
 import nawv.signing.KeystoreInfo
+import nawv.signing.SecretProtectionStatus
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -45,10 +47,20 @@ data class NawvUiState(
     val canInstallUnknownApps: Boolean = true,
     val deviceAbis: List<String> = emptyList(),
     val keystoreInfo: KeystoreInfo? = null,
+    val keyProtectionStatus: SecretProtectionStatus = SecretProtectionStatus.STANDARD,
     val isRotatingKey: Boolean = false,
     val showInstallPermissionGuide: Boolean = false,
     val installPermissionOpenedSettings: Boolean = false,
     val installPermissionStillOffHint: Boolean = false
+)
+
+data class PendingRedownloadPrompt(
+    val url: String,
+    val fileName: String,
+    val existingFilePath: String,
+    val existingSizeBytes: Long,
+    val kind: RemoteDownloadKind,
+    val folderLabel: String
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -97,6 +109,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _gitHubImportState = MutableStateFlow(GitHubImportUiState())
     val gitHubImportState: StateFlow<GitHubImportUiState> = _gitHubImportState.asStateFlow()
     private var activeGitHubFetchJob: Job? = null
+    private var hasCheckedTrackedReposOnImportOpen = false
+    private var hasAppliedDebugSeeds = false
+
+    private val _pendingRedownload = MutableStateFlow<PendingRedownloadPrompt?>(null)
+    val pendingRedownload: StateFlow<PendingRedownloadPrompt?> = _pendingRedownload.asStateFlow()
+    private var pendingRedownloadOnError: ((String) -> Unit)? = null
 
     val byoApk: ByoApkController = ByoApkController(
         application = application,
@@ -137,11 +155,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun initializeStartup() {
         viewModelScope.launch {
+            settingsStore.ensureDefaultReposSeeded()
             settingsStore.settingsFlow.first()
+            TrackedRepoUpdateScheduler.ensureScheduled(getApplication())
             _uiState.update { it.copy(settingsLoaded = true) }
             runCatching { signManager.ensureKeystoreInfo() }
                 .onSuccess { info ->
-                    _uiState.update { it.copy(keystoreInfo = info) }
+                    val protection = signManager.getSecretProtectionStatus()
+                    _uiState.update {
+                        it.copy(
+                            keystoreInfo = info,
+                            keyProtectionStatus = protection
+                        )
+                    }
                     byoApk.updateLocalKeystoreFingerprint(info.sha256Fingerprint)
                 }
             keyBackup.refreshDetectedBackup()
@@ -194,7 +220,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("Download cancelled")
     }
 
-    fun downloadFromUrl(rawUrl: String, onError: (String) -> Unit = {}) {
+    fun dismissPendingRedownload() {
+        _pendingRedownload.value = null
+        pendingRedownloadOnError = null
+    }
+
+    fun confirmPendingRedownload() {
+        val prompt = _pendingRedownload.value ?: return
+        val onError = pendingRedownloadOnError ?: {}
+        _pendingRedownload.value = null
+        pendingRedownloadOnError = null
+        downloadFromUrl(
+            rawUrl = prompt.url,
+            forceRedownload = true,
+            expectedFileName = prompt.fileName,
+            onError = onError
+        )
+    }
+
+    fun openExistingPendingDownload() {
+        val prompt = _pendingRedownload.value ?: return
+        val onError = pendingRedownloadOnError ?: {}
+        _pendingRedownload.value = null
+        pendingRedownloadOnError = null
+        val file = File(prompt.existingFilePath)
+        if (!file.exists() || !file.isFile) {
+            showToast("File no longer exists — downloading again")
+            downloadFromUrl(
+                rawUrl = prompt.url,
+                forceRedownload = true,
+                expectedFileName = prompt.fileName,
+                onError = onError
+            )
+            return
+        }
+        handleReadyDownloadedFile(
+            file = file,
+            displayName = prompt.fileName,
+            kind = prompt.kind,
+            isFreshDownload = false,
+            onError = onError
+        )
+    }
+
+    fun downloadFromUrl(
+        rawUrl: String,
+        forceRedownload: Boolean = false,
+        expectedFileName: String? = null,
+        onDownloaded: (() -> Unit)? = null,
+        onError: (String) -> Unit = {}
+    ) {
         val trimmed = rawUrl.trim()
         when {
             RemoteUrlDownloader.isFtp(trimmed) -> {
@@ -217,26 +292,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        activeDownloadJob?.cancel()
-        _remoteDownloadState.value = RemoteDownloadUiState(
-            isDownloading = true,
-            sourceUrl = trimmed,
-            fileName = trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "Connecting…" }
-        )
-
         val app = getApplication<Application>()
-        val targetDir = if (localExplorer.hasStorageAccess()) {
+        val hasStorage = localExplorer.hasStorageAccess()
+        val targetDir = if (hasStorage) {
             localExplorer.ensureNawvDirectories()
             localExplorer.nawvDownloadDir
         } else {
             File(app.cacheDir, "downloads").apply { mkdirs() }
         }
+        val folderLabel = if (hasStorage) "Nawv/Download" else "app downloads cache"
+
+        if (!forceRedownload) {
+            val duplicate = findExistingDownload(
+                rawUrl = trimmed,
+                targetDir = targetDir,
+                expectedFileName = expectedFileName,
+                folderLabel = folderLabel
+            )
+            if (duplicate != null) {
+                pendingRedownloadOnError = onError
+                _pendingRedownload.value = duplicate
+                return
+            }
+        }
+
+        activeDownloadJob?.cancel()
+        _remoteDownloadState.value = RemoteDownloadUiState(
+            isDownloading = true,
+            sourceUrl = trimmed,
+            fileName = expectedFileName?.takeIf { it.isNotBlank() }
+                ?: trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "Connecting…" }
+        )
 
         activeDownloadJob = viewModelScope.launch {
             val result = runCatching {
                 RemoteUrlDownloader.download(
                     rawUrl = trimmed,
                     targetDir = targetDir,
+                    overwriteExisting = forceRedownload,
                     onProgress = { name, bytesRead, totalBytes ->
                         _remoteDownloadState.update {
                             it.copy(
@@ -251,25 +344,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             activeDownloadJob = null
-            result.onSuccess { downloaded ->
+            result.onSuccess { outcome ->
                 _remoteDownloadState.value = RemoteDownloadUiState()
-                when (downloaded.kind) {
-                    RemoteDownloadKind.APK -> {
-                        showToast("Downloaded ${downloaded.displayName}")
-                        byoApk.loadApkFromUri(Uri.fromFile(downloaded.file), deleteSourceAfterSign = false)
-                        localExplorer.refresh()
+                when (outcome) {
+                    is RemoteDownloadOutcome.AlreadyExists -> {
+                        pendingRedownloadOnError = onError
+                        _pendingRedownload.value = PendingRedownloadPrompt(
+                            url = trimmed,
+                            fileName = outcome.displayName,
+                            existingFilePath = outcome.existingFile.absolutePath,
+                            existingSizeBytes = outcome.existingSizeBytes,
+                            kind = outcome.kind,
+                            folderLabel = folderLabel
+                        )
                     }
-                    RemoteDownloadKind.ZIP -> {
-                        showToast("Downloaded ${downloaded.displayName} — extracting…")
-                        localExplorer.importZipFromFile(
-                            zipFile = downloaded.file,
-                            onError = { errMsg ->
-                                _remoteDownloadState.update { it.copy(errorMessage = errMsg) }
-                                onError(errMsg)
-                            },
-                            onSuccess = {
-                                selectHomeTab(NawvHomeTab.EXPLORE)
-                            }
+                    is RemoteDownloadOutcome.Downloaded -> {
+                        val downloaded = outcome.result
+                        settingsStore.recordDownloadedFile(
+                            rawUrl = trimmed,
+                            filePath = downloaded.file.absolutePath,
+                            fileName = downloaded.displayName,
+                            sizeBytes = downloaded.totalBytes
+                        )
+                        onDownloaded?.invoke()
+                        handleReadyDownloadedFile(
+                            file = downloaded.file,
+                            displayName = downloaded.displayName,
+                            kind = downloaded.kind,
+                            isFreshDownload = true,
+                            onError = onError
                         )
                     }
                 }
@@ -279,6 +382,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _remoteDownloadState.value = RemoteDownloadUiState(errorMessage = msg)
                 onError(msg)
                 showToast(msg)
+            }
+        }
+    }
+
+    private fun findExistingDownload(
+        rawUrl: String,
+        targetDir: File,
+        expectedFileName: String?,
+        folderLabel: String
+    ): PendingRedownloadPrompt? {
+        val normalized = DownloadedFileRecord.normalizeUrl(rawUrl)
+        val recorded = settings.value.downloadedFiles.firstOrNull {
+            it.normalizedUrl == normalized
+        }
+        if (recorded != null) {
+            val recordedFile = File(recorded.filePath)
+            if (recordedFile.exists() && recordedFile.isFile && recordedFile.length() > 0L) {
+                val kind = if (recordedFile.name.endsWith(".zip", ignoreCase = true)) {
+                    RemoteDownloadKind.ZIP
+                } else {
+                    RemoteDownloadKind.APK
+                }
+                return PendingRedownloadPrompt(
+                    url = rawUrl,
+                    fileName = recordedFile.name,
+                    existingFilePath = recordedFile.absolutePath,
+                    existingSizeBytes = recordedFile.length(),
+                    kind = kind,
+                    folderLabel = folderLabel
+                )
+            }
+        }
+        val candidateName = expectedFileName?.takeIf { it.isNotBlank() }
+            ?: RemoteUrlDownloader.inferQuickFileName(rawUrl)
+            ?: return null
+        val existing = RemoteUrlDownloader.findExistingFile(targetDir, candidateName) ?: return null
+        val kind = if (existing.name.endsWith(".zip", ignoreCase = true)) {
+            RemoteDownloadKind.ZIP
+        } else {
+            RemoteDownloadKind.APK
+        }
+        return PendingRedownloadPrompt(
+            url = rawUrl,
+            fileName = existing.name,
+            existingFilePath = existing.absolutePath,
+            existingSizeBytes = existing.length(),
+            kind = kind,
+            folderLabel = folderLabel
+        )
+    }
+
+    private fun handleReadyDownloadedFile(
+        file: File,
+        displayName: String,
+        kind: RemoteDownloadKind,
+        isFreshDownload: Boolean,
+        onError: (String) -> Unit
+    ) {
+        when (kind) {
+            RemoteDownloadKind.APK -> {
+                showToast(if (isFreshDownload) "Downloaded $displayName" else "Opening $displayName")
+                byoApk.loadApkFromUri(Uri.fromFile(file), deleteSourceAfterSign = false)
+                localExplorer.refresh()
+            }
+            RemoteDownloadKind.ZIP -> {
+                showToast(
+                    if (isFreshDownload) "Downloaded $displayName — extracting…"
+                    else "Extracting $displayName…"
+                )
+                localExplorer.importZipFromFile(
+                    zipFile = file,
+                    onError = { errMsg ->
+                        _remoteDownloadState.update { it.copy(errorMessage = errMsg) }
+                        onError(errMsg)
+                    },
+                    onSuccess = {
+                        selectHomeTab(NawvHomeTab.EXPLORE)
+                    }
+                )
             }
         }
     }
@@ -315,6 +497,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearGitHubImportError() {
         _gitHubImportState.update { it.copy(errorMessage = null) }
+    }
+
+    fun initializeDebugSeeds(isDebugBuild: Boolean) {
+        if (!isDebugBuild || hasAppliedDebugSeeds) return
+        hasAppliedDebugSeeds = true
+        viewModelScope.launch {
+            settingsStore.ensureDebugReposSeeded()
+        }
+    }
+
+    fun onImportScreenOpened() {
+        if (hasCheckedTrackedReposOnImportOpen) return
+        hasCheckedTrackedReposOnImportOpen = true
+        checkAllTrackedReposNow(silent = true)
+    }
+
+    fun checkAllTrackedReposNow(silent: Boolean = false) {
+        if (_gitHubImportState.value.isCheckingTrackedRepos) return
+        viewModelScope.launch {
+            _gitHubImportState.update { it.copy(isCheckingTrackedRepos = true) }
+            try {
+                val checked = TrackedRepoUpdateChecker.checkAll(
+                    context = getApplication(),
+                    supportedAbis = _uiState.value.deviceAbis
+                )
+                if (!silent) {
+                    showToast(
+                        if (checked > 0) "Checked $checked tracked ${if (checked == 1) "repo" else "repos"}"
+                        else "Could not reach GitHub"
+                    )
+                }
+            } finally {
+                _gitHubImportState.update { it.copy(isCheckingTrackedRepos = false) }
+            }
+        }
+    }
+
+    fun checkSingleGitHubRepo(saved: SavedGitHubRepo) {
+        if (_gitHubImportState.value.checkingRepoKey == saved.storageKey) return
+        viewModelScope.launch {
+            _gitHubImportState.update { it.copy(checkingRepoKey = saved.storageKey) }
+            try {
+                TrackedRepoUpdateChecker.checkSingle(
+                    context = getApplication(),
+                    saved = saved,
+                    supportedAbis = _uiState.value.deviceAbis
+                ).onSuccess { updated ->
+                    val msg = when {
+                        updated.hasUpdateAvailable -> "Update available: ${updated.repo} ${updated.lastTagName}"
+                        updated.isUpToDate -> "${updated.repo} is up to date (${updated.lastTagName})"
+                        updated.lastTagName.isNotBlank() -> "${updated.repo} latest: ${updated.lastTagName}"
+                        else -> "${updated.repo} checked"
+                    }
+                    showToast(msg)
+                }.onFailure { err ->
+                    showToast(err.message ?: "Failed to check ${saved.fullName}")
+                }
+            } finally {
+                _gitHubImportState.update { state ->
+                    if (state.checkingRepoKey == saved.storageKey) {
+                        state.copy(checkingRepoKey = null)
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
     }
 
     fun addAndDownloadGitHubRepo(
@@ -359,7 +608,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         _prefilledImportUrl.value = asset.downloadUrl
-        downloadFromUrl(asset.downloadUrl) { errMsg ->
+        downloadFromUrl(
+            rawUrl = asset.downloadUrl,
+            expectedFileName = asset.name,
+            onDownloaded = {
+                viewModelScope.launch {
+                    settingsStore.markGitHubRepoDownloaded(
+                        owner = release.owner,
+                        repo = release.repo,
+                        tagName = release.tagName
+                    )
+                }
+            }
+        ) { errMsg ->
             _gitHubImportState.update { it.copy(errorMessage = errMsg) }
         }
     }
@@ -392,6 +653,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     release = release,
                     supportedAbis = _uiState.value.deviceAbis
                 )
+                val now = System.currentTimeMillis()
                 settingsStore.upsertSavedGitHubRepo(
                     SavedGitHubRepo(
                         owner = release.owner,
@@ -400,7 +662,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         lastAssetName = preferred?.name.orEmpty(),
                         lastAssetSizeBytes = preferred?.sizeBytes ?: 0L,
                         lastPublishedAt = release.publishedAt,
-                        addedAtMillis = System.currentTimeMillis()
+                        addedAtMillis = now,
+                        lastCheckedAtMillis = now
                     )
                 )
 
@@ -422,7 +685,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val tagLabel = release.tagName.ifBlank { "latest" }
                 showToast("Fetching ${release.fullName} $tagLabel (${target.name})")
                 _prefilledImportUrl.value = target.downloadUrl
-                downloadFromUrl(target.downloadUrl) { errMsg ->
+                downloadFromUrl(
+                    rawUrl = target.downloadUrl,
+                    expectedFileName = target.name,
+                    onDownloaded = {
+                        viewModelScope.launch {
+                            settingsStore.markGitHubRepoDownloaded(
+                                owner = release.owner,
+                                repo = release.repo,
+                                tagName = release.tagName
+                            )
+                        }
+                    }
+                ) { errMsg ->
                     _gitHubImportState.update { it.copy(errorMessage = errMsg) }
                     onError(errMsg)
                 }
@@ -546,6 +821,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { info ->
                     _uiState.update { it.copy(keystoreInfo = info, isRotatingKey = false) }
                     byoApk.updateLocalKeystoreFingerprint(info.sha256Fingerprint)
+                    keyBackup.refreshExportBundle()
                     showToast("Signing key rotated")
                 }
                 .onFailure { err ->

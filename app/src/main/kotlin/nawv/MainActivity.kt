@@ -6,10 +6,8 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -56,21 +54,24 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import nawv.data.model.NawvConfig
 import nawv.data.model.NawvHomeTab
-import nawv.signing.KeyBackupCrypto
+import nawv.ui.ActiveSigningDrawer
 import nawv.ui.KeyBackupDialogMode
+import nawv.ui.KeystoreBackupTab
 import nawv.ui.MainViewModel
+import nawv.ui.SecretsDrawerTab
 import nawv.ui.components.FloatingIslandBottomBar
 import nawv.ui.components.NawvAdaptiveNavRail
 import nawv.ui.components.WarmTabHost
 import nawv.ui.screens.BringYourOwnApkDrawer
-import nawv.ui.screens.CreateKeyBackupDialog
 import nawv.ui.screens.DetectedKeyBackupCard
 import nawv.ui.screens.ExploreScreen
 import nawv.ui.screens.ImportScreen
 import nawv.ui.screens.InstallPermissionGuideScreen
 import nawv.ui.screens.InstalledScreen
 import nawv.ui.screens.InstallerSettingsScreen
+import nawv.ui.screens.KeystoreBackupDrawer
 import nawv.ui.screens.RestoreKeyBackupDialog
+import nawv.ui.screens.SecretsDrawer
 import nawv.ui.screens.StartupPermissionsScreen
 import nawv.ui.theme.LocalGitHubColors
 import nawv.ui.theme.NawvTheme
@@ -179,27 +180,13 @@ private fun NawvApp(
     val remoteDownloadState by viewModel.remoteDownloadState.collectAsStateWithLifecycle()
     val prefilledImportUrl by viewModel.prefilledImportUrl.collectAsStateWithLifecycle()
     val gitHubImportState by viewModel.gitHubImportState.collectAsStateWithLifecycle()
+    val pendingRedownload by viewModel.pendingRedownload.collectAsStateWithLifecycle()
     val keyBackupState by viewModel.keyBackup.uiState.collectAsStateWithLifecycle()
     var startupPermissionsDismissed by rememberSaveable { mutableStateOf(false) }
-    var pendingSafBackupPins by remember { mutableStateOf<Pair<String, String>?>(null) }
     val context = LocalContext.current
 
     val openGitHubRepo: () -> Unit = {
         viewModel.openExternalHttpsUrl(NawvConfig.GITHUB_REPO_URL)
-    }
-
-    val backupSavePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
-    ) { uri ->
-        val pins = pendingSafBackupPins
-        pendingSafBackupPins = null
-        if (uri != null && pins != null) {
-            viewModel.keyBackup.createEncryptedBackup(
-                pin = pins.first,
-                confirmPin = pins.second,
-                destinationUri = uri
-            )
-        }
     }
 
     val openInstallPermissionSettings: () -> Unit = {
@@ -242,6 +229,10 @@ private fun NawvApp(
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshPermissionState()
         viewModel.localExplorer.onPermissionCheckResume()
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.initializeDebugSeeds(BuildConfig.DEBUG)
     }
 
     LaunchedEffect(pendingPayload, uiState.settingsLoaded) {
@@ -300,9 +291,10 @@ private fun NawvApp(
                 onInstall = viewModel.byoApk::patchSignAndInstall,
                 onOpenInstalled = viewModel.byoApk::openInstalledApp,
                 onBackupKey = viewModel.keyBackup::openCreateBackupDialog,
-                onExportSelfApkToShared = {
+                onExportSelfApkToShared = { launchUninstallAfter ->
                     viewModel.byoApk.exportSignedSelfApkToSharedStorage(
-                        targetDir = viewModel.localExplorer.nawvDownloadDir
+                        targetDir = viewModel.localExplorer.nawvDownloadDir,
+                        launchUninstallAfter = launchUninstallAfter
                     )
                 },
                 onExportSelfApkToUri = viewModel.byoApk::exportSignedSelfApkToUri,
@@ -311,21 +303,61 @@ private fun NawvApp(
             )
         }
 
+        if (rootGate == RootGate.MAIN && keyBackupState.activeDrawer == ActiveSigningDrawer.SECRETS) {
+            SecretsDrawer(
+                state = keyBackupState,
+                keystoreInfo = uiState.keystoreInfo,
+                keyProtectionStatus = uiState.keyProtectionStatus,
+                onSelectTab = viewModel.keyBackup::selectSecretsTab,
+                onUpdateExportStorePass = viewModel.keyBackup::updateExportDraftStorePassword,
+                onUpdateExportKeyAlias = viewModel.keyBackup::updateExportDraftKeyAlias,
+                onUpdateExportKeyPass = viewModel.keyBackup::updateExportDraftKeyPassword,
+                onRegenerateExportStorePass = viewModel.keyBackup::regenerateExportStorePassword,
+                onRegenerateExportKeyPass = viewModel.keyBackup::regenerateExportKeyPassword,
+                onSyncExportPasswords = viewModel.keyBackup::syncExportPasswordsToStore,
+                onOpenImportEnv = viewModel.keyBackup::openImportEnvUri,
+                onUpdateImportBase64 = viewModel.keyBackup::updateImportKeystoreBase64,
+                onUpdateImportStorePass = viewModel.keyBackup::updateImportStorePassword,
+                onUpdateImportKeyAlias = viewModel.keyBackup::updateImportKeyAlias,
+                onUpdateImportKeyPass = viewModel.keyBackup::updateImportKeyPassword,
+                onPasteEnv = viewModel.keyBackup::pasteEnvIntoImport,
+                onApplyImport = viewModel.keyBackup::applyImportedSecrets,
+                onNotify = viewModel::showToast,
+                onDismiss = viewModel.keyBackup::dismissDrawer
+            )
+        }
+
+        if (rootGate == RootGate.MAIN && keyBackupState.activeDrawer == ActiveSigningDrawer.BACKUP) {
+            KeystoreBackupDrawer(
+                state = keyBackupState,
+                keystoreInfo = uiState.keystoreInfo,
+                keyProtectionStatus = uiState.keyProtectionStatus,
+                isRotatingKey = uiState.isRotatingKey,
+                hasStorageAccess = explorerState.hasStorageAccess,
+                onSelectTab = viewModel.keyBackup::selectBackupTab,
+                onExportZip = { password, confirmPassword, destinationUri ->
+                    viewModel.keyBackup.exportZipBackup(
+                        password = password,
+                        confirmPassword = confirmPassword,
+                        destinationUri = destinationUri
+                    )
+                },
+                onOpenImportZip = viewModel.keyBackup::openImportZipUri,
+                onUnlockLockedZip = viewModel.keyBackup::unlockLockedZip,
+                onClearLockedZip = viewModel.keyBackup::clearLockedZip,
+                onRestoreDetectedBackup = { detected ->
+                    viewModel.keyBackup.openRestoreBackupDialog(detected)
+                },
+                onDeleteDetectedBackup = viewModel.keyBackup::deleteDetectedBackup,
+                onApplyRestorePreview = viewModel.keyBackup::applyRestorePreview,
+                onClearRestorePreview = viewModel.keyBackup::clearRestorePreview,
+                onRotateKey = viewModel::rotateSigningKey,
+                onDismiss = viewModel.keyBackup::dismissDrawer
+            )
+        }
+
         if (rootGate == RootGate.MAIN) {
             when (keyBackupState.dialogMode) {
-                KeyBackupDialogMode.CREATE_BACKUP -> CreateKeyBackupDialog(
-                    isBusy = keyBackupState.isBusy,
-                    errorMessage = keyBackupState.errorMessage,
-                    hasStorageAccess = explorerState.hasStorageAccess,
-                    onConfirm = { pin, confirmPin ->
-                        viewModel.keyBackup.createEncryptedBackup(pin = pin, confirmPin = confirmPin)
-                    },
-                    onPickLocation = { pin, confirmPin ->
-                        pendingSafBackupPins = pin to confirmPin
-                        backupSavePicker.launch(KeyBackupCrypto.BACKUP_FILE_NAME)
-                    },
-                    onDismiss = viewModel.keyBackup::dismissDialog
-                )
                 KeyBackupDialogMode.RESTORE_BACKUP -> {
                     val target = keyBackupState.pendingRestoreTarget ?: keyBackupState.detectedBackup
                     if (target != null) {
@@ -454,6 +486,7 @@ private fun NawvApp(
                                             visible = bannerBackup != null &&
                                                 !keyBackupState.restoreBannerDismissed &&
                                                 !byoApkState.isOpen &&
+                                                !keyBackupState.isDrawerOpen &&
                                                 keyBackupState.dialogMode == KeyBackupDialogMode.NONE &&
                                                 activeHomeTab != NawvHomeTab.SETTINGS
                                         ) {
@@ -495,56 +528,70 @@ private fun NawvApp(
                                                     onDeleteAllInstalledApks = viewModel.localExplorer::deleteInstalledApks,
                                                     onNotify = viewModel::showToast
                                                 )
-                                                NawvHomeTab.IMPORT -> ImportScreen(
-                                                    isExtractingZip = explorerState.isImportingZip,
-                                                    remoteDownload = remoteDownloadState,
-                                                    prefilledUrl = prefilledImportUrl,
-                                                    savedGitHubRepos = settings.savedGitHubRepos,
-                                                    gitHubImportState = gitHubImportState,
-                                                    onConsumePrefilledUrl = viewModel::consumePrefilledImportUrl,
-                                                    onPickLocalApk = { uri ->
-                                                        viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = false)
-                                                    },
-                                                    onImportZipFile = { zipFile, onError ->
-                                                        viewModel.localExplorer.importZipFromFile(
-                                                            zipFile = zipFile,
-                                                            onError = onError,
-                                                            onSuccess = {
-                                                                viewModel.selectHomeTab(NawvHomeTab.EXPLORE)
-                                                            }
-                                                        )
-                                                    },
-                                                    onDownloadRemoteUrl = viewModel::downloadFromUrl,
-                                                    onOpenNawvUrl = viewModel::handleNawvUrl,
-                                                    onAddAndDownloadGitHubRepo = viewModel::addAndDownloadGitHubRepo,
-                                                    onDownloadLatestGitHubRepo = { repo ->
-                                                        viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = false)
-                                                    },
-                                                    onPickGitHubAssets = { repo ->
-                                                        viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = true)
-                                                    },
-                                                    onRemoveGitHubRepo = viewModel::removeSavedGitHubRepo,
-                                                    onSelectGitHubAsset = viewModel::downloadGitHubAsset,
-                                                    onDismissGitHubAssetPicker = viewModel::dismissGitHubAssetPicker,
-                                                    onClearGitHubError = viewModel::clearGitHubImportError,
-                                                    onCancelRemoteDownload = viewModel::cancelRemoteDownload,
-                                                    onNotify = viewModel::showToast
-                                                )
+                                                NawvHomeTab.IMPORT -> {
+                                                    LaunchedEffect(isActive) {
+                                                        if (isActive) {
+                                                            viewModel.onImportScreenOpened()
+                                                        }
+                                                    }
+                                                    ImportScreen(
+                                                        isExtractingZip = explorerState.isImportingZip,
+                                                        remoteDownload = remoteDownloadState,
+                                                        prefilledUrl = prefilledImportUrl,
+                                                        savedGitHubRepos = settings.savedGitHubRepos,
+                                                        gitHubImportState = gitHubImportState,
+                                                        pendingRedownload = pendingRedownload,
+                                                        onConfirmRedownload = viewModel::confirmPendingRedownload,
+                                                        onOpenExistingDownload = viewModel::openExistingPendingDownload,
+                                                        onDismissRedownload = viewModel::dismissPendingRedownload,
+                                                        onConsumePrefilledUrl = viewModel::consumePrefilledImportUrl,
+                                                        onPickLocalApk = { uri ->
+                                                            viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = false)
+                                                        },
+                                                        onImportZipFile = { zipFile, onError ->
+                                                            viewModel.localExplorer.importZipFromFile(
+                                                                zipFile = zipFile,
+                                                                onError = onError,
+                                                                onSuccess = {
+                                                                    viewModel.selectHomeTab(NawvHomeTab.EXPLORE)
+                                                                }
+                                                            )
+                                                        },
+                                                        onDownloadRemoteUrl = { url, onError ->
+                                                            viewModel.downloadFromUrl(rawUrl = url, onError = onError)
+                                                        },
+                                                        onOpenNawvUrl = viewModel::handleNawvUrl,
+                                                        onAddAndDownloadGitHubRepo = viewModel::addAndDownloadGitHubRepo,
+                                                        onDownloadLatestGitHubRepo = { repo ->
+                                                            viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = false)
+                                                        },
+                                                        onPickGitHubAssets = { repo ->
+                                                            viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = true)
+                                                        },
+                                                        onCheckGitHubRepo = viewModel::checkSingleGitHubRepo,
+                                                        onCheckAllGitHubRepos = { viewModel.checkAllTrackedReposNow(silent = false) },
+                                                        onRemoveGitHubRepo = viewModel::removeSavedGitHubRepo,
+                                                        onSelectGitHubAsset = viewModel::downloadGitHubAsset,
+                                                        onDismissGitHubAssetPicker = viewModel::dismissGitHubAssetPicker,
+                                                        onClearGitHubError = viewModel::clearGitHubImportError,
+                                                        onCancelRemoteDownload = viewModel::cancelRemoteDownload,
+                                                        onNotify = viewModel::showToast
+                                                    )
+                                                }
                                                 NawvHomeTab.SETTINGS -> InstallerSettingsScreen(
                                                     settings = settings,
                                                     keystoreInfo = uiState.keystoreInfo,
-                                                    isRotatingKey = uiState.isRotatingKey,
+                                                    keyProtectionStatus = uiState.keyProtectionStatus,
                                                     canInstallUnknownApps = uiState.canInstallUnknownApps,
+                                                    hasDetectedBackup = keyBackupState.detectedBackup != null,
                                                     explorerState = explorerState,
-                                                    keyBackupState = keyBackupState,
                                                     onToggleAutoSign = viewModel::setAutoSignUnsigned,
-                                                    onRotateKey = viewModel::rotateSigningKey,
-                                                    onOpenCreateBackup = viewModel.keyBackup::openCreateBackupDialog,
-                                                    onOpenRestoreBackup = {
-                                                        viewModel.keyBackup.openRestoreBackupDialog()
+                                                    onOpenSecretsDrawer = {
+                                                        viewModel.keyBackup.openSecretsDrawer(SecretsDrawerTab.EXPORT)
                                                     },
-                                                    onRestoreBackupFromUri = viewModel.keyBackup::inspectBackupFromUri,
-                                                    onDeleteBackup = viewModel.keyBackup::deleteDetectedBackup,
+                                                    onOpenBackupDrawer = {
+                                                        viewModel.keyBackup.openBackupDrawer(KeystoreBackupTab.BACKUP)
+                                                    },
                                                     onOpenGitHub = openGitHubRepo,
                                                     onSetupInstallPermission = openInstallPermissionSettings,
                                                     onRequestAllFilesAccess = requestAllFilesAccess,

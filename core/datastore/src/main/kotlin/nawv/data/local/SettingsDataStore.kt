@@ -13,6 +13,46 @@ import nawv.data.model.SavedGitHubRepo
 
 private val Context.nawvDataStore by preferencesDataStore(name = "nawv_prefs")
 
+data class DownloadedFileRecord(
+    val normalizedUrl: String,
+    val filePath: String,
+    val fileName: String,
+    val sizeBytes: Long = 0L,
+    val downloadedAtMillis: Long = 0L
+) {
+    fun encode(): String {
+        fun clean(v: String): String = v.replace(Regex("[\t\r\n]+"), " ").trim()
+        return listOf(
+            clean(normalizedUrl),
+            clean(filePath),
+            clean(fileName),
+            sizeBytes.coerceAtLeast(0L).toString(),
+            downloadedAtMillis.coerceAtLeast(0L).toString()
+        ).joinToString("\t")
+    }
+
+    companion object {
+        fun normalizeUrl(raw: String): String =
+            raw.trim().substringBefore('#')
+
+        fun decode(raw: String): DownloadedFileRecord? {
+            val parts = raw.split('\t')
+            if (parts.size < 3) return null
+            val url = parts[0].trim()
+            val path = parts[1].trim()
+            val name = parts[2].trim()
+            if (url.isEmpty() || path.isEmpty() || name.isEmpty()) return null
+            return DownloadedFileRecord(
+                normalizedUrl = url,
+                filePath = path,
+                fileName = name,
+                sizeBytes = parts.getOrNull(3)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                downloadedAtMillis = parts.getOrNull(4)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            )
+        }
+    }
+}
+
 data class NawvSettings(
     val autoSignUnsigned: Boolean = true,
     val accent: MetroAccent = MetroAccent.COBALT,
@@ -21,7 +61,8 @@ data class NawvSettings(
     val downloadsFolderUri: String = "",
     val extraScanFolderUris: Set<String> = emptySet(),
     val installedByAppPackages: Set<String> = emptySet(),
-    val savedGitHubRepos: List<SavedGitHubRepo> = emptyList()
+    val savedGitHubRepos: List<SavedGitHubRepo> = listOf(SavedGitHubRepo.defaultNawv()),
+    val downloadedFiles: List<DownloadedFileRecord> = emptyList()
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -35,6 +76,9 @@ class SettingsDataStore(private val context: Context) {
         val EXTRA_SCAN_FOLDER_URIS = stringSetPreferencesKey("extra_scan_folder_uris")
         val INSTALLED_BY_APP_PACKAGES = stringSetPreferencesKey("installed_by_app_packages")
         val SAVED_GITHUB_REPOS = stringSetPreferencesKey("saved_github_repos")
+        val DEFAULT_REPOS_SEEDED = booleanPreferencesKey("default_github_repos_seeded")
+        val DEBUG_REPOS_SEEDED = booleanPreferencesKey("debug_github_repos_seeded")
+        val DOWNLOADED_FILES = stringSetPreferencesKey("downloaded_files")
     }
 
     val settingsFlow: Flow<NawvSettings> = context.nawvDataStore.data.map { prefs ->
@@ -42,6 +86,15 @@ class SettingsDataStore(private val context: Context) {
         val accent = MetroAccent.entries.firstOrNull { it.name == accentName } ?: MetroAccent.COBALT
         val themeName = prefs[Keys.THEME_MODE] ?: ThemeMode.DARK.name
         val themeMode = ThemeMode.entries.firstOrNull { it.name == themeName } ?: ThemeMode.DARK
+        val decodedRepos = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+            .mapNotNull(SavedGitHubRepo::decode)
+            .distinctBy { it.storageKey }
+        val isSeeded = prefs[Keys.DEFAULT_REPOS_SEEDED] == true
+        val effectiveRepos = if (!isSeeded && decodedRepos.none { it.storageKey == SavedGitHubRepo.defaultNawv().storageKey }) {
+            decodedRepos + SavedGitHubRepo.defaultNawv()
+        } else {
+            decodedRepos
+        }
         NawvSettings(
             autoSignUnsigned = prefs[Keys.AUTO_SIGN] ?: true,
             accent = accent,
@@ -50,10 +103,11 @@ class SettingsDataStore(private val context: Context) {
             downloadsFolderUri = prefs[Keys.DOWNLOADS_FOLDER_URI] ?: "",
             extraScanFolderUris = prefs[Keys.EXTRA_SCAN_FOLDER_URIS] ?: emptySet(),
             installedByAppPackages = prefs[Keys.INSTALLED_BY_APP_PACKAGES] ?: emptySet(),
-            savedGitHubRepos = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
-                .mapNotNull(SavedGitHubRepo::decode)
-                .distinctBy { it.storageKey }
-                .sortedByDescending { it.addedAtMillis }
+            savedGitHubRepos = effectiveRepos.sortedByDescending { it.addedAtMillis },
+            downloadedFiles = (prefs[Keys.DOWNLOADED_FILES] ?: emptySet())
+                .mapNotNull(DownloadedFileRecord::decode)
+                .distinctBy { it.normalizedUrl }
+                .sortedByDescending { it.downloadedAtMillis }
         )
     }
 
@@ -120,20 +174,105 @@ class SettingsDataStore(private val context: Context) {
         }
     }
 
+    suspend fun ensureDefaultReposSeeded() {
+        context.nawvDataStore.edit { prefs ->
+            if (prefs[Keys.DEFAULT_REPOS_SEEDED] == true) return@edit
+            val current = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+                .distinctBy { it.storageKey }
+            val defaultRepo = SavedGitHubRepo.defaultNawv(addedAtMillis = System.currentTimeMillis())
+            val merged = if (current.any { it.storageKey == defaultRepo.storageKey }) {
+                current
+            } else {
+                current + defaultRepo
+            }
+            prefs[Keys.SAVED_GITHUB_REPOS] = merged.map { it.encode() }.toSet()
+            prefs[Keys.DEFAULT_REPOS_SEEDED] = true
+        }
+    }
+
+    suspend fun ensureDebugReposSeeded() {
+        context.nawvDataStore.edit { prefs ->
+            if (prefs[Keys.DEBUG_REPOS_SEEDED] == true) return@edit
+            val current = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+                .distinctBy { it.storageKey }
+            val currentByKey = current.associateBy { it.storageKey }
+            val seeds = SavedGitHubRepo.debugSeedRepos()
+            val mergedByKey = currentByKey.toMutableMap()
+            seeds.forEach { seed ->
+                val existing = mergedByKey[seed.storageKey]
+                mergedByKey[seed.storageKey] = if (existing == null) {
+                    seed
+                } else {
+                    existing.copy(
+                        lastTagName = existing.lastTagName.ifBlank { seed.lastTagName },
+                        lastAssetName = existing.lastAssetName.ifBlank { seed.lastAssetName },
+                        lastAssetSizeBytes = if (existing.lastAssetSizeBytes > 0L) existing.lastAssetSizeBytes else seed.lastAssetSizeBytes,
+                        lastPublishedAt = existing.lastPublishedAt.ifBlank { seed.lastPublishedAt },
+                        lastCheckedAtMillis = if (existing.lastCheckedAtMillis > 0L) existing.lastCheckedAtMillis else seed.lastCheckedAtMillis,
+                        downloadedTagName = existing.downloadedTagName.ifBlank { seed.downloadedTagName }
+                    )
+                }
+            }
+            prefs[Keys.SAVED_GITHUB_REPOS] = mergedByKey.values.map { it.encode() }.toSet()
+            prefs[Keys.DEFAULT_REPOS_SEEDED] = true
+            prefs[Keys.DEBUG_REPOS_SEEDED] = true
+        }
+    }
+
     suspend fun upsertSavedGitHubRepo(repo: SavedGitHubRepo) {
         context.nawvDataStore.edit { prefs ->
-            val existing = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+            val current = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
                 .mapNotNull(SavedGitHubRepo::decode)
-                .filterNot { it.storageKey == repo.storageKey }
-            val preservedAddedAt = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
-                .mapNotNull(SavedGitHubRepo::decode)
-                .firstOrNull { it.storageKey == repo.storageKey }
-                ?.addedAtMillis
-                ?.takeIf { it > 0L }
+            val prev = current.firstOrNull { it.storageKey == repo.storageKey }
+            val existing = current.filterNot { it.storageKey == repo.storageKey }
+            val preservedAddedAt = prev?.addedAtMillis?.takeIf { it > 0L }
                 ?: repo.addedAtMillis.takeIf { it > 0L }
                 ?: System.currentTimeMillis()
-            val updated = repo.copy(addedAtMillis = preservedAddedAt)
+            val resolvedDownloadedTag = repo.downloadedTagName.ifBlank { prev?.downloadedTagName.orEmpty() }
+            val updated = repo.copy(
+                addedAtMillis = preservedAddedAt,
+                downloadedTagName = resolvedDownloadedTag
+            )
             prefs[Keys.SAVED_GITHUB_REPOS] = (existing + updated).map { it.encode() }.toSet()
+            prefs[Keys.DEFAULT_REPOS_SEEDED] = true
+        }
+    }
+
+    suspend fun markGitHubRepoDownloaded(owner: String, repo: String, tagName: String) {
+        if (tagName.isBlank()) return
+        val targetKey = "${owner.trim().lowercase()}/${repo.trim().lowercase()}"
+        context.nawvDataStore.edit { prefs ->
+            val current = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+            val updated = current.map { entry ->
+                if (entry.storageKey == targetKey) {
+                    entry.copy(downloadedTagName = tagName.trim())
+                } else {
+                    entry
+                }
+            }
+            prefs[Keys.SAVED_GITHUB_REPOS] = updated.map { it.encode() }.toSet()
+        }
+    }
+
+    suspend fun updateTrackedGitHubRepos(updates: List<SavedGitHubRepo>) {
+        if (updates.isEmpty()) return
+        val updatesByKey = updates.associateBy { it.storageKey }
+        context.nawvDataStore.edit { prefs ->
+            val current = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+            if (current.isEmpty()) return@edit
+            val merged = current.map { existing ->
+                val incoming = updatesByKey[existing.storageKey] ?: return@map existing
+                incoming.copy(
+                    addedAtMillis = existing.addedAtMillis.takeIf { it > 0L }
+                        ?: incoming.addedAtMillis,
+                    downloadedTagName = existing.downloadedTagName.ifBlank { incoming.downloadedTagName }
+                )
+            }
+            prefs[Keys.SAVED_GITHUB_REPOS] = merged.map { it.encode() }.toSet()
         }
     }
 
@@ -146,6 +285,32 @@ class SettingsDataStore(private val context: Context) {
                 .map { it.encode() }
                 .toSet()
             prefs[Keys.SAVED_GITHUB_REPOS] = updated
+            prefs[Keys.DEFAULT_REPOS_SEEDED] = true
+        }
+    }
+
+    suspend fun recordDownloadedFile(
+        rawUrl: String,
+        filePath: String,
+        fileName: String,
+        sizeBytes: Long
+    ) {
+        val normalized = DownloadedFileRecord.normalizeUrl(rawUrl)
+        if (normalized.isEmpty() || filePath.isBlank() || fileName.isBlank()) return
+        context.nawvDataStore.edit { prefs ->
+            val current = (prefs[Keys.DOWNLOADED_FILES] ?: emptySet())
+                .mapNotNull(DownloadedFileRecord::decode)
+                .filterNot { it.normalizedUrl == normalized }
+            val updated = DownloadedFileRecord(
+                normalizedUrl = normalized,
+                filePath = filePath.trim(),
+                fileName = fileName.trim(),
+                sizeBytes = sizeBytes.coerceAtLeast(0L),
+                downloadedAtMillis = System.currentTimeMillis()
+            )
+            // Keep at most 100 most recent entries so preferences stay compact.
+            val capped = (listOf(updated) + current).take(100)
+            prefs[Keys.DOWNLOADED_FILES] = capped.map { it.encode() }.toSet()
         }
     }
 }

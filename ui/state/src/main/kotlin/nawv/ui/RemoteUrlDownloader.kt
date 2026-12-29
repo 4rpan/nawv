@@ -23,6 +23,17 @@ data class RemoteDownloadResult(
     val totalBytes: Long
 )
 
+sealed interface RemoteDownloadOutcome {
+    data class Downloaded(val result: RemoteDownloadResult) : RemoteDownloadOutcome
+    data class AlreadyExists(
+        val existingFile: File,
+        val displayName: String,
+        val kind: RemoteDownloadKind,
+        val existingSizeBytes: Long,
+        val resolvedUrl: String
+    ) : RemoteDownloadOutcome
+}
+
 data class RemoteDownloadUiState(
     val isDownloading: Boolean = false,
     val sourceUrl: String = "",
@@ -67,11 +78,38 @@ object RemoteUrlDownloader {
 
     fun isMagnet(url: String): Boolean = url.trim().lowercase().startsWith("magnet:?")
 
+    /**
+     * Best-effort filename inferred from a URL path without making a network request.
+     * Returns null when the URL does not clearly end with a file name.
+     */
+    fun inferQuickFileName(rawUrl: String): String? {
+        val parsed = runCatching { URL(rawUrl.trim()) }.getOrNull() ?: return null
+        val rawSeg = parsed.path.orEmpty().substringAfterLast('/')
+        if (rawSeg.isBlank() || rawSeg == "/") return null
+        val decoded = runCatching { URLDecoder.decode(rawSeg, "UTF-8") }.getOrDefault(rawSeg)
+        val sanitized = sanitizeFileName(decoded)
+        return sanitized.takeIf { it.contains('.') }
+    }
+
+    /**
+     * Looks up a non-empty existing file in [dir] matching [fileName] (sanitized).
+     */
+    fun findExistingFile(dir: File, fileName: String): File? {
+        if (!dir.exists() || fileName.isBlank()) return null
+        val sanitized = sanitizeFileName(fileName)
+        val direct = File(dir, sanitized)
+        if (direct.exists() && direct.isFile && direct.length() > 0L) return direct
+        val raw = File(dir, fileName.substringAfterLast('/').substringAfterLast('\\'))
+        if (raw.exists() && raw.isFile && raw.length() > 0L) return raw
+        return null
+    }
+
     suspend fun download(
         rawUrl: String,
         targetDir: File,
+        overwriteExisting: Boolean = false,
         onProgress: (fileName: String, bytesRead: Long, totalBytes: Long) -> Unit
-    ): RemoteDownloadResult = withContext(Dispatchers.IO) {
+    ): RemoteDownloadOutcome = withContext(Dispatchers.IO) {
         val initialUrl = rawUrl.trim()
         require(isHttpOrHttps(initialUrl)) {
             "Only http:// and https:// URLs are supported for remote downloads."
@@ -147,6 +185,34 @@ object RemoteUrlDownloader {
                 url = currentUrl,
                 contentType = contentType
             )
+
+            // Check for an existing downloaded file before streaming the response body.
+            if (!overwriteExisting) {
+                val sanitizedBase = sanitizeFileName(inferredName)
+                val guessedKind = guessKindFromNameAndMime(sanitizedBase, contentType)
+                val candidates = buildList {
+                    add(sanitizedBase)
+                    if (guessedKind != null) add(ensureExtension(sanitizedBase, guessedKind))
+                }.distinct()
+                val existing = candidates.firstNotNullOfOrNull { findExistingFile(targetDir, it) }
+                if (existing != null) {
+                    val detectedExistingKind = detectKind(existing, existing.name, contentType)
+                        ?: guessedKind
+                        ?: if (existing.name.endsWith(".zip", ignoreCase = true)) {
+                            RemoteDownloadKind.ZIP
+                        } else {
+                            RemoteDownloadKind.APK
+                        }
+                    return@withContext RemoteDownloadOutcome.AlreadyExists(
+                        existingFile = existing,
+                        displayName = existing.name,
+                        kind = detectedExistingKind,
+                        existingSizeBytes = existing.length(),
+                        resolvedUrl = currentUrl.toString()
+                    )
+                }
+            }
+
             onProgress(inferredName, 0L, totalBytes)
 
             val tempFile = File(targetDir, ".download_${System.currentTimeMillis()}.part")
@@ -190,17 +256,26 @@ object RemoteUrlDownloader {
                     )
 
                 val finalFileName = ensureExtension(sanitizeFileName(inferredName), kind)
-                val finalFile = uniqueFile(targetDir, finalFileName)
+                val finalFile = if (overwriteExisting) {
+                    File(targetDir, finalFileName)
+                } else {
+                    uniqueFile(targetDir, finalFileName)
+                }
+                if (overwriteExisting && finalFile.exists()) {
+                    runCatching { finalFile.delete() }
+                }
                 if (!tempFile.renameTo(finalFile)) {
                     tempFile.copyTo(finalFile, overwrite = true)
                     tempFile.delete()
                 }
 
-                RemoteDownloadResult(
-                    file = finalFile,
-                    displayName = finalFile.name,
-                    kind = kind,
-                    totalBytes = finalFile.length()
+                RemoteDownloadOutcome.Downloaded(
+                    RemoteDownloadResult(
+                        file = finalFile,
+                        displayName = finalFile.name,
+                        kind = kind,
+                        totalBytes = finalFile.length()
+                    )
                 )
             } catch (t: Throwable) {
                 runCatching { tempFile.delete() }
@@ -280,6 +355,15 @@ object RemoteUrlDownloader {
             ZipCentralDirectoryScanner.containsApkEntry(file) -> RemoteDownloadKind.ZIP
             lowerName.endsWith(".apk") -> RemoteDownloadKind.APK
             else -> RemoteDownloadKind.ZIP
+        }
+    }
+
+    private fun guessKindFromNameAndMime(fileName: String, contentType: String): RemoteDownloadKind? {
+        val lower = fileName.lowercase()
+        return when {
+            lower.endsWith(".apk") || contentType == APK_MIME -> RemoteDownloadKind.APK
+            lower.endsWith(".zip") || contentType == ZIP_MIME -> RemoteDownloadKind.ZIP
+            else -> null
         }
     }
 

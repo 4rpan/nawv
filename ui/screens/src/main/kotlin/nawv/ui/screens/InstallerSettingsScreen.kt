@@ -20,12 +20,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,12 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -51,8 +49,8 @@ import androidx.compose.ui.unit.sp
 import nawv.data.local.NawvSettings
 import nawv.data.model.NawvConfig
 import nawv.signing.KeystoreInfo
+import nawv.signing.SecretProtectionStatus
 import nawv.ui.ExploreFolderKind
-import nawv.ui.KeyBackupUiState
 import nawv.ui.LocalExplorerUiState
 import nawv.ui.components.PermissionStatusPill
 import nawv.ui.theme.LocalGitHubColors
@@ -62,16 +60,13 @@ import nawv.ui.theme.MonoDetailStyle
 fun InstallerSettingsScreen(
     settings: NawvSettings,
     keystoreInfo: KeystoreInfo?,
-    isRotatingKey: Boolean,
+    keyProtectionStatus: SecretProtectionStatus = SecretProtectionStatus.STANDARD,
     canInstallUnknownApps: Boolean,
+    hasDetectedBackup: Boolean = false,
     explorerState: LocalExplorerUiState,
-    keyBackupState: KeyBackupUiState,
     onToggleAutoSign: (Boolean) -> Unit,
-    onRotateKey: () -> Unit,
-    onOpenCreateBackup: () -> Unit,
-    onOpenRestoreBackup: () -> Unit,
-    onRestoreBackupFromUri: (Uri) -> Unit,
-    onDeleteBackup: () -> Unit,
+    onOpenSecretsDrawer: () -> Unit,
+    onOpenBackupDrawer: () -> Unit,
     onOpenGitHub: () -> Unit,
     onSetupInstallPermission: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
@@ -82,7 +77,6 @@ fun InstallerSettingsScreen(
 ) {
     val gh = LocalGitHubColors.current
     val context = LocalContext.current
-    var showRotateConfirm by remember { mutableStateOf(false) }
 
     val legacyPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -108,50 +102,6 @@ fun InstallerSettingsScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) onExtraFolderGranted(uri)
-    }
-
-    val backupFilePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) onRestoreBackupFromUri(uri)
-    }
-
-    if (showRotateConfirm) {
-        AlertDialog(
-            onDismissRequest = { showRotateConfirm = false },
-            containerColor = gh.surfaceCard,
-            shape = RoundedCornerShape(14.dp),
-            title = {
-                Text(
-                    text = "Rotate V3 signing key?",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = gh.inkPrimary
-                )
-            },
-            text = {
-                Text(
-                    text = "Apps signed with the old key must be uninstalled before updating with the new key.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = gh.inkSecondary
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showRotateConfirm = false
-                        onRotateKey()
-                    },
-                    modifier = Modifier.testTag("settings_confirm_rotate_key_button")
-                ) {
-                    Text("Rotate", color = gh.danger, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRotateConfirm = false }) {
-                    Text("Cancel", color = gh.inkSecondary)
-                }
-            }
-        )
     }
 
     LazyColumn(
@@ -216,6 +166,25 @@ fun InstallerSettingsScreen(
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(top = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VerifiedUser,
+                            contentDescription = null,
+                            tint = gh.successFg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "${keyProtectionStatus.label} · Auto-managed",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = gh.successFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 IconButton(
                     onClick = {
@@ -277,89 +246,81 @@ fun InstallerSettingsScreen(
             HorizontalDivider(thickness = 0.5.dp, color = gh.border, modifier = Modifier.padding(horizontal = 16.dp))
         }
 
-        keyBackupState.detectedBackup?.let { detected ->
-            item(key = "settings_detected_backup_card") {
-                DetectedKeyBackupCard(
-                    backup = detected,
-                    onRestoreClick = onOpenRestoreBackup,
-                    onDeleteClick = onDeleteBackup,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                )
-            }
-        }
-
-        item(key = "settings_backup_key_row") {
+        item(key = "settings_secrets_drawer_row") {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = !keyBackupState.isBusy) { onOpenCreateBackup() }
+                    .clickable { onOpenSecretsDrawer() }
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag("settings_secrets_drawer_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Key,
+                    contentDescription = null,
+                    tint = gh.accentBright,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Secret Import & Export",
+                        fontSize = 15.sp,
+                        color = gh.inkPrimary
+                    )
+                    Text(
+                        text = "GitHub Secrets · .env copy, paste & edit",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = gh.inkMuted
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open Secret Import & Export",
+                    tint = gh.inkMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = gh.border, modifier = Modifier.padding(horizontal = 16.dp))
+        }
+
+        item(key = "settings_backup_drawer_row") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenBackupDrawer() }
                     .padding(horizontal = 16.dp, vertical = 14.dp)
                     .testTag("settings_backup_key_button"),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Icon(
+                    imageVector = Icons.Outlined.FolderZip,
+                    contentDescription = null,
+                    tint = gh.accentBright,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Back up signing key (PIN)",
+                        text = "Backup & Retrieve Keystore",
                         fontSize = 15.sp,
                         color = gh.inkPrimary
                     )
                     Text(
-                        text = "Temporary encrypted backup for reinstalling nawv",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = gh.inkMuted
-                    )
-                }
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = gh.border, modifier = Modifier.padding(horizontal = 16.dp))
-        }
-
-        item(key = "settings_restore_key_row") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !keyBackupState.isBusy) {
-                        if (keyBackupState.detectedBackup != null) {
-                            onOpenRestoreBackup()
+                        text = if (hasDetectedBackup) {
+                            "Backup found · .zip archive, restore & rotate"
                         } else {
-                            backupFilePicker.launch(arrayOf("*/*"))
-                        }
-                    }
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-                    .testTag("settings_restore_key_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        text = "Restore signing key",
-                        fontSize = 15.sp,
-                        color = gh.inkPrimary
-                    )
-                    Text(
-                        text = "Decrypts with PIN and auto-deletes the backup file",
+                            "Encrypted .zip archive, restore & rotate"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = gh.inkMuted
+                        color = if (hasDetectedBackup) gh.successFg else gh.inkMuted
                     )
                 }
-            }
-            HorizontalDivider(thickness = 0.5.dp, color = gh.border, modifier = Modifier.padding(horizontal = 16.dp))
-        }
-
-        item(key = "settings_rotate_row") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !isRotatingKey) { showRotateConfirm = true }
-                    .padding(horizontal = 16.dp, vertical = 15.dp)
-                    .testTag("settings_rotate_key_button"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = if (isRotatingKey) "Rotating signing key…" else "Rotate signing key",
-                    fontSize = 15.sp,
-                    color = if (isRotatingKey) gh.inkMuted else gh.danger
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open Backup & Retrieve Keystore",
+                    tint = gh.inkMuted,
+                    modifier = Modifier.size(20.dp)
                 )
             }
             HorizontalDivider(thickness = 0.5.dp, color = gh.border)

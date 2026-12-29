@@ -1,555 +1,362 @@
 package nawv.ui.screens
 
 import android.text.format.Formatter
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.FolderZip
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
-import nawv.data.model.GitHubRepoRef
 import nawv.data.model.SavedGitHubRepo
 import nawv.ui.GitHubImportUiState
-import nawv.ui.components.GitHubCard
 import nawv.ui.components.GitHubPillBadge
-import nawv.ui.components.GitHubPrimaryButton
-import nawv.ui.components.GitHubSecondaryButton
-import nawv.ui.components.gitHubInputColors
 import nawv.ui.theme.LocalGitHubColors
 import nawv.ui.theme.MonoDetailStyle
 
 @Composable
-fun GitHubRepoImportSection(
+internal fun SavedGitHubReposSection(
     savedRepos: List<SavedGitHubRepo>,
     gitHubState: GitHubImportUiState,
     isDownloading: Boolean,
-    onAddAndDownload: (owner: String, repo: String, onError: (String) -> Unit) -> Unit,
     onDownloadLatest: (SavedGitHubRepo) -> Unit,
     onPickAssets: (SavedGitHubRepo) -> Unit,
+    onCheckRepo: (SavedGitHubRepo) -> Unit,
+    onCheckAll: () -> Unit,
     onRemoveRepo: (owner: String, repo: String) -> Unit,
-    onSelectAsset: (GitHubLatestRelease, GitHubReleaseAsset) -> Unit,
-    onDismissAssetPicker: () -> Unit,
-    onClearError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val gh = LocalGitHubColors.current
-    val context = LocalContext.current
-    var ownerText by rememberSaveable { mutableStateOf("") }
-    var repoText by rememberSaveable { mutableStateOf("") }
-    var localError by rememberSaveable { mutableStateOf<String?>(null) }
-
-    val validatedRef = remember(ownerText, repoText) {
-        GitHubRepoRef.create(ownerText, repoText)
-    }
     val isBusy = isDownloading || gitHubState.isFetchingRelease
-    val displayError = localError ?: gitHubState.errorMessage
-
-    val handleOwnerChange: (String) -> Unit = { input ->
-        localError = null
-        onClearError()
-        val parsedFull = if (input.contains('/')) GitHubRepoRef.parseFromText(input) else null
-        if (parsedFull != null) {
-            ownerText = parsedFull.owner
-            repoText = parsedFull.repo
-        } else {
-            ownerText = input.trimStart()
-        }
-    }
-
-    val handleRepoChange: (String) -> Unit = { input ->
-        localError = null
-        onClearError()
-        val parsedFull = if (input.contains('/')) GitHubRepoRef.parseFromText(input) else null
-        if (parsedFull != null) {
-            ownerText = parsedFull.owner
-            repoText = parsedFull.repo
-        } else {
-            repoText = input.trimStart()
-        }
-    }
-
-    val handleSubmit: () -> Unit = {
-        localError = null
-        val ref = GitHubRepoRef.create(ownerText, repoText)
-            ?: GitHubRepoRef.parseFromText(ownerText)
-        if (ref == null) {
-            localError = "Enter a valid GitHub username and repository name (e.g. 4rpan / nawv)."
-        } else {
-            ownerText = ref.owner
-            repoText = ref.repo
-            onAddAndDownload(ref.owner, ref.repo) { errMsg ->
-                localError = errMsg
-            }
-        }
-    }
+    val isCheckingAny = gitHubState.isCheckingTrackedRepos
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .padding(horizontal = 16.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "GITHUB REPOSITORY",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.9.sp,
-                color = gh.inkMuted
-            )
-            AnimatedVisibility(
-                visible = validatedRef != null,
-                enter = fadeIn(),
-                exit = fadeOut()
-            ) {
-                GitHubPillBadge(
-                    text = validatedRef?.fullName.orEmpty(),
-                    textColor = gh.accentBright,
-                    containerColor = gh.accentTint,
-                    borderColor = gh.accent.copy(alpha = 0.35f)
-                )
-            }
-        }
-
-        Text(
-            text = "Add a public GitHub repository to download its latest release APK or ZIP automatically.",
-            style = MaterialTheme.typography.bodySmall,
-            color = gh.inkMuted
-        )
-
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val useTwoColumns = maxWidth >= 340.dp
-            if (useTwoColumns) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedTextField(
-                        value = ownerText,
-                        onValueChange = handleOwnerChange,
-                        label = { Text("Username", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        placeholder = {
-                            Text("e.g. 4rpan", style = MonoDetailStyle.copy(fontSize = 12.sp), color = gh.inkMuted)
-                        },
-                        singleLine = true,
-                        enabled = !isBusy,
-                        textStyle = MonoDetailStyle.copy(color = gh.inkPrimary, fontSize = 13.sp),
-                        colors = gitHubInputColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("import_github_owner_input")
-                    )
-                    OutlinedTextField(
-                        value = repoText,
-                        onValueChange = handleRepoChange,
-                        label = { Text("Repo name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        placeholder = {
-                            Text("e.g. nawv", style = MonoDetailStyle.copy(fontSize = 12.sp), color = gh.inkMuted)
-                        },
-                        singleLine = true,
-                        enabled = !isBusy,
-                        textStyle = MonoDetailStyle.copy(color = gh.inkPrimary, fontSize = 13.sp),
-                        colors = gitHubInputColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("import_github_repo_input")
-                    )
-                }
-            } else {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedTextField(
-                        value = ownerText,
-                        onValueChange = handleOwnerChange,
-                        label = { Text("Username") },
-                        placeholder = {
-                            Text("e.g. 4rpan", style = MonoDetailStyle.copy(fontSize = 12.sp), color = gh.inkMuted)
-                        },
-                        singleLine = true,
-                        enabled = !isBusy,
-                        textStyle = MonoDetailStyle.copy(color = gh.inkPrimary, fontSize = 13.sp),
-                        colors = gitHubInputColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("import_github_owner_input")
-                    )
-                    OutlinedTextField(
-                        value = repoText,
-                        onValueChange = handleRepoChange,
-                        label = { Text("Repo name") },
-                        placeholder = {
-                            Text("e.g. nawv", style = MonoDetailStyle.copy(fontSize = 12.sp), color = gh.inkMuted)
-                        },
-                        singleLine = true,
-                        enabled = !isBusy,
-                        textStyle = MonoDetailStyle.copy(color = gh.inkPrimary, fontSize = 13.sp),
-                        colors = gitHubInputColors(),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("import_github_repo_input")
-                    )
-                }
-            }
-        }
-
-        AnimatedVisibility(visible = displayError != null) {
-            displayError?.let { msg ->
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = gh.dangerTint,
-                    border = BorderStroke(0.75.dp, gh.danger.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.ErrorOutline,
-                            contentDescription = null,
-                            tint = gh.danger,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = gh.inkPrimary
-                        )
-                    }
-                }
-            }
-        }
-
-        GitHubPrimaryButton(
-            text = if (gitHubState.isFetchingRelease) "Fetching latest release…" else "Add & download latest",
-            icon = if (gitHubState.isFetchingRelease) Icons.Filled.Sync else Icons.Filled.Download,
-            enabled = ownerText.isNotBlank() && repoText.isNotBlank() && !isBusy,
-            containerColor = gh.accent,
-            onClick = handleSubmit,
-            modifier = Modifier.fillMaxWidth(),
-            testTag = "import_github_add_button"
-        )
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "SAVED REPOSITORIES",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.9.sp,
-                color = gh.inkMuted
-            )
-            if (savedRepos.isNotEmpty()) {
-                GitHubPillBadge(
-                    text = "${savedRepos.size}",
-                    textColor = gh.inkSecondary,
-                    containerColor = gh.surfaceSubtle,
-                    borderColor = gh.border
-                )
-            }
-        }
-
-        if (savedRepos.isEmpty()) {
-            GitHubCard(
-                containerColor = gh.surfaceCard,
-                contentPadding = PaddingValues(16.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = gh.surfaceSubtle,
-                        border = BorderStroke(0.75.dp, gh.border),
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Code,
-                                contentDescription = null,
-                                tint = gh.inkMuted,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "No repositories added yet",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = gh.inkPrimary
-                        )
-                        Text(
-                            text = "Enter owner and repo above or open nawv://github/<owner>/<repo>",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = gh.inkMuted
-                        )
-                    }
-                }
-            }
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                savedRepos.forEach { repo ->
-                    val isThisFetching = gitHubState.isFetchingRelease &&
-                        gitHubState.activeRepoKey == repo.storageKey
-                    SavedGitHubRepoCard(
-                        repo = repo,
-                        isFetching = isThisFetching,
-                        isAnyBusy = isBusy,
-                        onDownloadLatest = { onDownloadLatest(repo) },
-                        onPickAssets = { onPickAssets(repo) },
-                        onRemove = { onRemoveRepo(repo.owner, repo.repo) },
-                        sizeLabel = if (repo.lastAssetSizeBytes > 0L) {
-                            Formatter.formatShortFileSize(context, repo.lastAssetSizeBytes)
-                        } else {
-                            ""
-                        }
-                    )
-                }
-            }
-        }
-
-        // Deep link quick reference
-        Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = gh.canvasDeep,
-            border = BorderStroke(0.75.dp, gh.borderMuted),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(
-                    text = "SUPPORTED nawv:// LINKS",
-                    fontSize = 10.sp,
+                    text = "TRACKED REPOSITORIES",
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.8.sp,
+                    letterSpacing = 0.9.sp,
                     color = gh.inkMuted
                 )
                 Text(
-                    text = "nawv://github/<owner>/<repo>",
-                    style = MonoDetailStyle.copy(fontSize = 11.sp),
-                    color = gh.accentBright
-                )
-                Text(
-                    text = "nawv://download?url=https://example.com/app.apk",
-                    style = MonoDetailStyle.copy(fontSize = 11.sp),
-                    color = gh.inkSecondary
+                    text = "Auto-checks every 8h",
+                    fontSize = 11.sp,
+                    color = gh.inkMuted.copy(alpha = 0.78f)
                 )
             }
+            RepoPillButton(
+                text = if (isCheckingAny) "Checking…" else "Check all",
+                enabled = !isCheckingAny && !isBusy,
+                textColor = if (isCheckingAny) gh.accentBright else gh.inkPrimary,
+                containerColor = if (isCheckingAny) gh.accentTint else gh.surfaceSubtle,
+                borderColor = if (isCheckingAny) gh.accent.copy(alpha = 0.4f) else gh.border,
+                fontWeight = FontWeight.Medium,
+                onClick = onCheckAll,
+                horizontalPadding = 12.dp,
+                testTag = "github_check_all_button"
+            )
         }
-    }
 
-    gitHubState.latestRelease?.let { release ->
-        GitHubAssetPickerDialog(
-            release = release,
-            onSelectAsset = { asset -> onSelectAsset(release, asset) },
-            onDismiss = onDismissAssetPicker
-        )
+        savedRepos.forEach { repo ->
+            val isThisFetching = gitHubState.isFetchingRelease &&
+                gitHubState.activeRepoKey == repo.storageKey
+            val isThisChecking = isCheckingAny || gitHubState.checkingRepoKey == repo.storageKey
+            TrackedRepoCard(
+                repo = repo,
+                isFetching = isThisFetching,
+                isChecking = isThisChecking,
+                isAnyBusy = isBusy,
+                onPrimaryAction = {
+                    if (repo.lastTagName.isBlank()) {
+                        onCheckRepo(repo)
+                    } else {
+                        onDownloadLatest(repo)
+                    }
+                },
+                onCheck = { onCheckRepo(repo) },
+                onPickFiles = { onPickAssets(repo) },
+                onRemove = { onRemoveRepo(repo.owner, repo.repo) }
+            )
+        }
     }
 }
 
 @Composable
-private fun SavedGitHubRepoCard(
+private fun TrackedRepoCard(
     repo: SavedGitHubRepo,
     isFetching: Boolean,
+    isChecking: Boolean,
     isAnyBusy: Boolean,
-    sizeLabel: String,
-    onDownloadLatest: () -> Unit,
-    onPickAssets: () -> Unit,
+    onPrimaryAction: () -> Unit,
+    onCheck: () -> Unit,
+    onPickFiles: () -> Unit,
     onRemove: () -> Unit
 ) {
     val gh = LocalGitHubColors.current
-    GitHubCard(
-        contentPadding = PaddingValues(14.dp),
-        modifier = Modifier.testTag("saved_github_repo_${repo.owner}_${repo.repo}")
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = gh.accentTint,
-                border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.3f)),
-                modifier = Modifier.size(38.dp)
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (isFetching) {
-                        CircularProgressIndicator(
-                            color = gh.accentBright,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Filled.Code,
-                            contentDescription = null,
-                            tint = gh.accentBright,
-                            modifier = Modifier.size(19.dp)
-                        )
+    val context = LocalContext.current
+
+    val hasUpdate = repo.hasUpdateAvailable
+    val isUpToDate = repo.isUpToDate
+    val hasReleaseInfo = repo.lastTagName.isNotBlank()
+
+    val sizeLabel = remember(repo.lastAssetSizeBytes, context) {
+        if (repo.lastAssetSizeBytes > 0L) {
+            Formatter.formatShortFileSize(context, repo.lastAssetSizeBytes)
+        } else {
+            ""
+        }
+    }
+    val assetKind = remember(repo.lastAssetName) {
+        when {
+            repo.lastAssetName.endsWith(".apk", ignoreCase = true) -> "APK"
+            repo.lastAssetName.endsWith(".zip", ignoreCase = true) -> "ZIP"
+            else -> ""
+        }
+    }
+    val timeLabel = remember(repo.lastPublishedAt, repo.lastCheckedAtMillis) {
+        val publishedMillis = parseIsoUtcMillis(repo.lastPublishedAt)
+        when {
+            publishedMillis != null -> formatRelativeTime(publishedMillis)
+            repo.lastCheckedAtMillis > 0L -> "Checked ${formatRelativeTime(repo.lastCheckedAtMillis)}"
+            else -> ""
+        }
+    }
+
+    val titleText = remember(repo.owner, repo.repo, gh) {
+        buildAnnotatedString {
+            withStyle(SpanStyle(color = gh.inkMuted, fontWeight = FontWeight.Normal)) {
+                append("${repo.owner}/")
+            }
+            withStyle(SpanStyle(color = gh.inkPrimary, fontWeight = FontWeight.SemiBold)) {
+                append(repo.repo)
+            }
+        }
+    }
+
+    val metaText = remember(repo.downloadedTagName, repo.lastTagName, hasUpdate, sizeLabel, assetKind, timeLabel, gh) {
+        buildAnnotatedString {
+            val parts = mutableListOf<Pair<String, Color>>()
+            if (hasUpdate) {
+                parts.add("${repo.downloadedTagName} → ${repo.lastTagName}" to gh.accentBright)
+            } else if (repo.lastTagName.isNotBlank()) {
+                parts.add(repo.lastTagName to gh.inkPrimary)
+            }
+            if (sizeLabel.isNotBlank()) {
+                val combined = if (assetKind.isNotBlank()) "$sizeLabel $assetKind" else sizeLabel
+                parts.add(combined to gh.inkSecondary)
+            }
+            if (timeLabel.isNotBlank()) {
+                parts.add(timeLabel to gh.inkMuted)
+            }
+            if (parts.isEmpty()) {
+                withStyle(SpanStyle(color = gh.inkMuted)) {
+                    append("No release info yet")
+                }
+            } else {
+                parts.forEachIndexed { index, (label, color) ->
+                    if (index > 0) {
+                        withStyle(SpanStyle(color = gh.inkMuted.copy(alpha = 0.6f))) {
+                            append("  ·  ")
+                        }
+                    }
+                    withStyle(SpanStyle(color = color)) {
+                        append(label)
                     }
                 }
             }
+        }
+    }
+
+    val cardBorderColor = when {
+        hasUpdate -> gh.accent.copy(alpha = 0.55f)
+        else -> gh.inkMuted.copy(alpha = 0.30f)
+    }
+
+    val primaryLabel = when {
+        isFetching -> "Fetching…"
+        hasUpdate -> "Update"
+        hasReleaseInfo -> "Download"
+        else -> "Check"
+    }
+    val primaryEmphasized = hasUpdate || !isUpToDate
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = gh.surfaceCard,
+        border = BorderStroke(1.dp, cardBorderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("saved_github_repo_${repo.owner}_${repo.repo}")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Top info section: repo identity, clear status, and key release metadata
             Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 14.5.sp,
+                            letterSpacing = (-0.1).sp
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp)
+                    )
+                    StatusIndicator(
+                        isChecking = isChecking,
+                        hasUpdate = hasUpdate,
+                        isUpToDate = isUpToDate,
+                        hasReleaseInfo = hasReleaseInfo
+                    )
+                }
+
                 Text(
-                    text = repo.fullName,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = gh.inkPrimary,
+                    text = metaText,
+                    style = MonoDetailStyle.copy(
+                        fontSize = 11.5.sp,
+                        fontWeight = if (hasUpdate) FontWeight.Medium else FontWeight.Normal
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            HorizontalDivider(thickness = 0.75.dp, color = gh.border)
+
+            // Bottom action bar: self-explanatory pill text buttons
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(gh.canvasDeep.copy(alpha = 0.45f))
+                    .padding(horizontal = 10.dp, vertical = 1.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (repo.lastTagName.isNotBlank()) {
-                        GitHubPillBadge(
-                            text = repo.lastTagName,
-                            textColor = gh.successFg,
-                            containerColor = gh.successTint,
-                            borderColor = gh.success.copy(alpha = 0.35f)
+                    RepoPillButton(
+                        text = primaryLabel,
+                        enabled = !isAnyBusy && !isChecking,
+                        textColor = when {
+                            isAnyBusy || isChecking -> gh.inkMuted
+                            primaryEmphasized -> Color.Black
+                            else -> gh.inkPrimary
+                        },
+                        containerColor = when {
+                            isAnyBusy || isChecking -> gh.surfaceSubtle
+                            primaryEmphasized -> gh.accent
+                            else -> gh.surfaceSubtle
+                        },
+                        borderColor = when {
+                            isAnyBusy || isChecking -> gh.border
+                            primaryEmphasized -> Color.Transparent
+                            else -> gh.border
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        horizontalPadding = 12.dp,
+                        onClick = onPrimaryAction,
+                        testTag = "github_download_latest_${repo.owner}_${repo.repo}"
+                    )
+                    if (hasReleaseInfo) {
+                        RepoPillButton(
+                            text = if (isChecking) "…" else "Check",
+                            enabled = !isAnyBusy && !isChecking,
+                            textColor = if (isAnyBusy || isChecking) gh.inkMuted else gh.inkSecondary,
+                            containerColor = gh.surfaceSubtle,
+                            borderColor = gh.border,
+                            fontWeight = FontWeight.Medium,
+                            horizontalPadding = 10.dp,
+                            onClick = onCheck,
+                            testTag = "github_check_repo_${repo.owner}_${repo.repo}"
                         )
                     }
-                    if (sizeLabel.isNotBlank()) {
-                        Text(
-                            text = sizeLabel,
-                            style = MonoDetailStyle.copy(fontSize = 11.sp),
-                            color = gh.inkMuted,
-                            maxLines = 1
-                        )
-                    }
+                    RepoPillButton(
+                        text = "Files",
+                        enabled = !isAnyBusy,
+                        textColor = if (isAnyBusy) gh.inkMuted else gh.inkSecondary,
+                        containerColor = gh.surfaceSubtle,
+                        borderColor = gh.border,
+                        fontWeight = FontWeight.Medium,
+                        horizontalPadding = 10.dp,
+                        onClick = onPickFiles,
+                        testTag = "github_pick_asset_${repo.owner}_${repo.repo}"
+                    )
                 }
-            }
-        }
 
-        if (repo.lastAssetName.isNotBlank()) {
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = repo.lastAssetName,
-                style = MonoDetailStyle.copy(fontSize = 11.sp),
-                color = gh.inkSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            GitHubSecondaryButton(
-                text = if (isFetching) "Checking…" else "Download latest",
-                icon = Icons.Filled.Download,
-                enabled = !isAnyBusy,
-                textColor = gh.accentBright,
-                borderColor = gh.accent.copy(alpha = 0.45f),
-                containerColor = gh.accentTint,
-                onClick = onDownloadLatest,
-                modifier = Modifier.weight(1f),
-                testTag = "github_download_latest_${repo.owner}_${repo.repo}"
-            )
-            IconButton(
-                enabled = !isAnyBusy,
-                onClick = onPickAssets,
-                modifier = Modifier.testTag("github_pick_asset_${repo.owner}_${repo.repo}")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.List,
-                    contentDescription = "Choose release asset",
-                    tint = if (isAnyBusy) gh.inkMuted else gh.inkSecondary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-            IconButton(
-                enabled = !isAnyBusy,
-                onClick = onRemove,
-                modifier = Modifier.testTag("github_remove_repo_${repo.owner}_${repo.repo}")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.DeleteOutline,
-                    contentDescription = "Remove repository",
-                    tint = if (isAnyBusy) gh.inkMuted else gh.danger,
-                    modifier = Modifier.size(20.dp)
+                RepoPillButton(
+                    text = "Remove",
+                    enabled = !isAnyBusy,
+                    textColor = if (isAnyBusy) gh.inkMuted.copy(alpha = 0.6f) else gh.inkMuted,
+                    containerColor = Color.Transparent,
+                    borderColor = gh.border,
+                    fontWeight = FontWeight.Medium,
+                    horizontalPadding = 10.dp,
+                    onClick = onRemove,
+                    testTag = "github_remove_repo_${repo.owner}_${repo.repo}"
                 )
             }
         }
@@ -557,7 +364,126 @@ private fun SavedGitHubRepoCard(
 }
 
 @Composable
-private fun GitHubAssetPickerDialog(
+private fun StatusIndicator(
+    isChecking: Boolean,
+    hasUpdate: Boolean,
+    isUpToDate: Boolean,
+    hasReleaseInfo: Boolean
+) {
+    val gh = LocalGitHubColors.current
+    val (dotColor, label, textColor) = when {
+        isChecking -> Triple(gh.accentBright, "Checking…", gh.accentBright)
+        hasUpdate -> Triple(gh.accentBright, "Update available", gh.accentBright)
+        isUpToDate -> Triple(gh.successFg.copy(alpha = 0.7f), "Up to date", gh.inkMuted)
+        hasReleaseInfo -> return
+        else -> Triple(gh.inkMuted.copy(alpha = 0.55f), "Unchecked", gh.inkMuted)
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = if (hasUpdate) FontWeight.SemiBold else FontWeight.Normal,
+            color = textColor,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun RepoPillButton(
+    text: String,
+    enabled: Boolean,
+    textColor: Color,
+    containerColor: Color,
+    borderColor: Color,
+    fontWeight: FontWeight,
+    horizontalPadding: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(
+                enabled = enabled,
+                indication = ripple(bounded = true),
+                interactionSource = null,
+                onClick = onClick
+            )
+            .testTag(testTag)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = containerColor,
+            border = if (borderColor == Color.Transparent) null else BorderStroke(0.75.dp, borderColor)
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = horizontalPadding, vertical = 6.dp)
+            ) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = 11.5.sp,
+                        fontWeight = fontWeight,
+                        letterSpacing = 0.1.sp
+                    ),
+                    color = textColor,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+private fun parseIsoUtcMillis(iso: String): Long? {
+    val trimmed = iso.trim()
+    if (trimmed.isEmpty()) return null
+    val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"
+    )
+    for (pattern in patterns) {
+        val parsed = runCatching {
+            val fmt = SimpleDateFormat(pattern, Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("UTC")
+            fmt.parse(trimmed)?.time
+        }.getOrNull()
+        if (parsed != null) return parsed
+    }
+    return null
+}
+
+private fun formatRelativeTime(epochMillis: Long): String {
+    val diffMs = (System.currentTimeMillis() - epochMillis).coerceAtLeast(0L)
+    val minutes = diffMs / 60_000L
+    val hours = minutes / 60L
+    val days = hours / 24L
+    return when {
+        minutes < 1L -> "just now"
+        minutes < 60L -> "${minutes}m ago"
+        hours < 24L -> "${hours}h ago"
+        days < 30L -> "${days}d ago"
+        else -> "${days / 30L}mo ago"
+    }
+}
+
+@Composable
+internal fun GitHubAssetPickerDialog(
     release: GitHubLatestRelease,
     onSelectAsset: (GitHubReleaseAsset) -> Unit,
     onDismiss: () -> Unit

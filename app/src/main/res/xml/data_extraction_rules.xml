@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
-    <cloud-backup />
+    <cloud-backup>
+        <!-- Preserve nawv_dev_keystore.p12 and DataStore on same-key reinstalls; exclude device-bound files. -->
+        <exclude domain="file" path=".nawv_key_snapshot.bin" />
+        <exclude domain="file" path=".nawv_ks_creds.bin" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path=".nawv_key_snapshot.bin" />
+        <exclude domain="file" path=".nawv_ks_creds.bin" />
+    </device-transfer>
 </data-extraction-rules>

@@ -19,4 +19,5 @@ android {
 dependencies {
   api(libs.apksig)
   api(libs.kotlinx.coroutines.core)
+  implementation(libs.zip4j)
 }

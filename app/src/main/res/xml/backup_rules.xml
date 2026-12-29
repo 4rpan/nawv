@@ -1,2 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<full-backup-content />
+<full-backup-content>
+    <!-- Android Auto Backup preserves nawv_dev_keystore.p12 and DataStore across same-key reinstalls. -->
+    <!-- Exclude device-bound AndroidKeyStore-sealed files since hardware keys never leave the device. -->
+    <exclude domain="file" path=".nawv_key_snapshot.bin" />
+    <exclude domain="file" path=".nawv_ks_creds.bin" />
+</full-backup-content>

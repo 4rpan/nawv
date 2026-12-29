@@ -17,6 +17,8 @@ import org.json.JSONObject
 
 data class GitHubImportUiState(
     val isFetchingRelease: Boolean = false,
+    val isCheckingTrackedRepos: Boolean = false,
+    val checkingRepoKey: String? = null,
     val activeRepoKey: String? = null,
     val latestRelease: GitHubLatestRelease? = null,
     val errorMessage: String? = null

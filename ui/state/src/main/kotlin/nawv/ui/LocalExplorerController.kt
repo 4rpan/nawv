@@ -107,7 +107,7 @@ data class LocalExplorerUiState(
             isGranted = false
         )
     ),
-    val selectedFolderId: String = LocalExplorerController.FOLDER_ID_DOWNLOADS,
+    val selectedFolderId: String = LocalExplorerController.FOLDER_ID_ALL,
     val entries: List<LocalArchiveEntry> = emptyList(),
     val fileFilter: ExploreFileFilter = ExploreFileFilter.ALL,
     val searchQuery: String = "",
@@ -383,7 +383,7 @@ class LocalExplorerController(
                 val removedId = customFolderId(uriString)
                 state.copy(
                     selectedFolderId = if (state.selectedFolderId == removedId) {
-                        FOLDER_ID_DOWNLOADS
+                        FOLDER_ID_ALL
                     } else {
                         state.selectedFolderId
                     }
@@ -828,7 +828,7 @@ class LocalExplorerController(
             state.copy(
                 hasStorageAccess = storageGranted,
                 folders = allFolders,
-                selectedFolderId = if (keepSelected) state.selectedFolderId else FOLDER_ID_DOWNLOADS,
+                selectedFolderId = if (keepSelected) state.selectedFolderId else FOLDER_ID_ALL,
                 showStartupPermissionPrompt = if (storageGranted) {
                     false
                 } else {
