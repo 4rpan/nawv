@@ -267,7 +267,7 @@ private fun SecretsExportSection(
                     letterSpacing = 0.8.sp,
                     color = gh.inkMuted
                 )
-                if (state.isUpdatingExportCreds) {
+                if (state.isLoadingExportBundle || state.isUpdatingExportCreds) {
                     CircularProgressIndicator(
                         strokeWidth = 1.75.dp,
                         color = gh.accentBright,
@@ -304,7 +304,7 @@ private fun SecretsExportSection(
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = if (state.isUpdatingExportCreds) "Syncing…" else "Copy .env",
+                        text = if (state.isLoadingExportBundle || state.isUpdatingExportCreds) "Syncing…" else "Copy .env",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = if (state.canCopyExportEnv) gh.accentBright else gh.inkMuted
@@ -320,11 +320,19 @@ private fun SecretsExportSection(
                     .padding(vertical = 12.dp),
                 horizontalArrangement = Arrangement.Center
             ) {
-                CircularProgressIndicator(
-                    strokeWidth = 2.dp,
-                    color = gh.accent,
-                    modifier = Modifier.size(18.dp)
-                )
+                if (state.errorMessage == null) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = gh.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Text(
+                        text = "Unable to load current signing secrets.",
+                        color = gh.danger,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
         } else {
             val b64Checksum = remember(bundle.keystoreBase64) {
@@ -358,13 +366,18 @@ private fun SecretsExportSection(
                                     "Copied ${SigningEnvBackup.KEY_STORE_B64}"
                                 )
                             },
-                            enabled = !state.isUpdatingExportCreds && !state.hasUnsavedExportChanges,
+                            enabled = !state.isLoadingExportBundle &&
+                                !state.isUpdatingExportCreds &&
+                                !state.hasUnsavedExportChanges,
                             modifier = Modifier.testTag("signing_copy_b64_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ContentCopy,
                                 contentDescription = "Copy ${SigningEnvBackup.KEY_STORE_B64}",
-                                tint = if (!state.isUpdatingExportCreds && !state.hasUnsavedExportChanges) {
+                                tint = if (!state.isLoadingExportBundle &&
+                                    !state.isUpdatingExportCreds &&
+                                    !state.hasUnsavedExportChanges
+                                ) {
                                     gh.inkSecondary
                                 } else {
                                     gh.inkMuted

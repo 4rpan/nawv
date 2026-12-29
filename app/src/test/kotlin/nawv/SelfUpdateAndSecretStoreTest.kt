@@ -251,6 +251,7 @@ class SelfUpdateAndSecretStoreTest {
             SigningEnvBackup.base64Checksum(initial.keystoreBase64) !=
                 SigningEnvBackup.base64Checksum(afterStorePass.keystoreBase64)
         )
+        assertEquals(afterStorePass, manager.exportSecretsState().first)
         assertEquals(initialInfo.sha256Fingerprint, manager.previewSecretsBundle(afterStorePass))
 
         // 2. Refresh keyPassword (syncing storePassword if provider links them)
@@ -270,6 +271,7 @@ class SelfUpdateAndSecretStoreTest {
             SigningEnvBackup.base64Checksum(afterStorePass.keystoreBase64) !=
                 SigningEnvBackup.base64Checksum(afterKeyPass.keystoreBase64)
         )
+        assertEquals(afterKeyPass, manager.exportSecretsState().first)
         assertEquals(initialInfo.sha256Fingerprint, manager.previewSecretsBundle(afterKeyPass))
 
         // 3. Change alias
@@ -284,6 +286,7 @@ class SelfUpdateAndSecretStoreTest {
             "Expected keystoreBase64 to change after updating alias",
             afterKeyPass.keystoreBase64 != afterAlias.keystoreBase64
         )
+        assertEquals(afterAlias, manager.exportSecretsState().first)
         assertEquals(initialInfo.sha256Fingerprint, manager.previewSecretsBundle(afterAlias))
     }
 }

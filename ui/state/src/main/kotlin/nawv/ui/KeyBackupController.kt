@@ -91,6 +91,7 @@ data class KeyBackupUiState(
     val lockedZipDisplayName: String? = null,
     val verifiedRestorePreview: VerifiedRestorePreview? = null,
     val isBusy: Boolean = false,
+    val isLoadingExportBundle: Boolean = false,
     val isUpdatingExportCreds: Boolean = false,
     val errorMessage: String? = null,
     val statusMessage: String? = null,
@@ -112,6 +113,7 @@ data class KeyBackupUiState(
     val canCopyExportEnv: Boolean
         get() = exportBundle != null &&
             !isBusy &&
+            !isLoadingExportBundle &&
             !isUpdatingExportCreds &&
             !hasUnsavedExportChanges
     val canSaveExportCredentials: Boolean
@@ -230,21 +232,33 @@ class KeyBackupController(
     }
 
     private fun loadExportBundle() {
+        _uiState.update { it.copy(isLoadingExportBundle = true, errorMessage = null) }
         scope.launch {
-            runCatching {
-                val bundle = signManager.exportSecretsBundle()
-                val supportsDistinct = signManager.supportsDistinctPkcs12Passwords()
-                bundle to supportsDistinct
-            }.onSuccess { (bundle, supportsDistinct) ->
-                _uiState.update { current ->
-                    // Do not clobber active unsaved edits if the user started editing while loading.
-                    val keepDraft = current.isUpdatingExportCreds || current.hasUnsavedExportChanges
-                    current.copy(
-                        distinctPasswordsSupported = supportsDistinct,
-                        exportBundle = bundle,
-                        exportDraftStorePassword = if (keepDraft) current.exportDraftStorePassword else bundle.storePassword,
-                        exportDraftKeyAlias = if (keepDraft) current.exportDraftKeyAlias else bundle.keyAlias,
-                        exportDraftKeyPassword = if (keepDraft) current.exportDraftKeyPassword else bundle.keyPassword
+            try {
+                saveExportCredsMutex.withLock {
+                    val (bundle, supportsDistinct) = signManager.exportSecretsState()
+                    _uiState.update { current ->
+                        // Do not clobber active unsaved edits if the user started editing while loading.
+                        val keepDraft = current.isUpdatingExportCreds || current.hasUnsavedExportChanges
+                        current.copy(
+                            isLoadingExportBundle = false,
+                            distinctPasswordsSupported = supportsDistinct,
+                            exportBundle = bundle,
+                            exportDraftStorePassword = if (keepDraft) current.exportDraftStorePassword else bundle.storePassword,
+                            exportDraftKeyAlias = if (keepDraft) current.exportDraftKeyAlias else bundle.keyAlias,
+                            exportDraftKeyPassword = if (keepDraft) current.exportDraftKeyPassword else bundle.keyPassword
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(isLoadingExportBundle = false) }
+                throw ce
+            } catch (err: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingExportBundle = false,
+                        exportBundle = null,
+                        errorMessage = err.message ?: "Could not load the active signing keystore."
                     )
                 }
             }
