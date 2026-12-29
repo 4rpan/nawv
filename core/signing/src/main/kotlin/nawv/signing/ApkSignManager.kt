@@ -17,6 +17,8 @@ import java.security.PrivateKey
 import java.security.cert.X509Certificate
 import java.util.Arrays
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -47,6 +49,7 @@ class ApkSignManager(private val context: Context) {
 
     @Volatile
     private var cachedDistinctPasswordsSupported: Boolean? = null
+    private val keystoreOperationsMutex = Mutex()
 
     private val keystoreFile: File
         get() = File(context.filesDir, KEYSTORE_FILE_NAME)
@@ -60,8 +63,12 @@ class ApkSignManager(private val context: Context) {
      * Returns true only when this platform's PKCS#12 provider truly enforces distinct
      * storePassword and keyPassword values (neither rejecting them nor silently ignoring keyPassword).
      */
-    suspend fun supportsDistinctPkcs12Passwords(): Boolean = withContext(Dispatchers.IO) {
-        cachedDistinctPasswordsSupported?.let { return@withContext it }
+    suspend fun supportsDistinctPkcs12Passwords(): Boolean = withKeystoreLock {
+        supportsDistinctPkcs12PasswordsLocked()
+    }
+
+    private fun supportsDistinctPkcs12PasswordsLocked(): Boolean {
+        cachedDistinctPasswordsSupported?.let { return it }
         val material = loadOrCreateKeyMaterial()
         val supported = probeDistinctPasswordsSupported(
             privateKey = material.privateKey,
@@ -97,12 +104,12 @@ class ApkSignManager(private val context: Context) {
         }
     }
 
-    suspend fun ensureKeystoreInfo(): KeystoreInfo = withContext(Dispatchers.IO) {
+    suspend fun ensureKeystoreInfo(): KeystoreInfo = withKeystoreLock {
         val material = loadOrCreateKeyMaterial()
         buildKeystoreInfo(material.cert)
     }
 
-    suspend fun rotateKeystore(): KeystoreInfo = withContext(Dispatchers.IO) {
+    suspend fun rotateKeystore(): KeystoreInfo = withKeystoreLock {
         if (keystoreFile.exists()) {
             keystoreFile.delete()
         }
@@ -112,12 +119,21 @@ class ApkSignManager(private val context: Context) {
         buildKeystoreInfo(material.cert)
     }
 
-    suspend fun exportRawKeystoreBytes(): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun exportRawKeystoreBytes(): ByteArray = withKeystoreLock {
         loadOrCreateKeyMaterial()
         keystoreFile.readBytes()
     }
 
-    suspend fun exportSecretsBundle(): SigningSecretsBundle = withContext(Dispatchers.IO) {
+    suspend fun exportSecretsBundle(): SigningSecretsBundle = withKeystoreLock {
+        exportSecretsBundleLocked()
+    }
+
+    suspend fun exportSecretsState(): Pair<SigningSecretsBundle, Boolean> = withKeystoreLock {
+        val bundle = exportSecretsBundleLocked()
+        bundle to supportsDistinctPkcs12PasswordsLocked()
+    }
+
+    private fun exportSecretsBundleLocked(): SigningSecretsBundle {
         val material = loadOrCreateKeyMaterial()
         val rawBytes = keystoreFile.readBytes()
         try {
@@ -134,7 +150,7 @@ class ApkSignManager(private val context: Context) {
      */
     suspend fun updateKeystoreCredentials(
         newCredentials: KeystoreCredentials
-    ): SigningSecretsBundle = withContext(Dispatchers.IO) {
+    ): SigningSecretsBundle = withKeystoreLock {
         val trimmedAlias = newCredentials.keyAlias.trim()
         require(SigningEnvBackup.isValidAlias(trimmedAlias)) {
             "Enter a valid alias (no spaces or control characters, max ${SigningEnvBackup.MAX_ALIAS_LENGTH} chars)."
@@ -214,7 +230,7 @@ class ApkSignManager(private val context: Context) {
         }
     }
 
-    suspend fun importSecretsBundle(bundle: SigningSecretsBundle): KeystoreInfo = withContext(Dispatchers.IO) {
+    suspend fun importSecretsBundle(bundle: SigningSecretsBundle): KeystoreInfo = withKeystoreLock {
         require(bundle.isComplete) { "Fill in all 4 SIGNING_* fields." }
         val creds = bundle.toCredentials()
         val rawBytes = bundle.decodeKeystoreBytes()
@@ -232,7 +248,7 @@ class ApkSignManager(private val context: Context) {
     /**
      * Restores raw keystore bytes from either the currently active keystore or a legacy `.enc` backup.
      */
-    suspend fun importVerifiedKeystoreBytes(rawBytes: ByteArray): KeystoreInfo = withContext(Dispatchers.IO) {
+    suspend fun importVerifiedKeystoreBytes(rawBytes: ByteArray): KeystoreInfo = withKeystoreLock {
         require(rawBytes.isNotEmpty()) { "Decrypted keystore is empty." }
         val candidates = listOfNotNull(loadActiveCredentials(), LEGACY_COMPAT_CREDENTIALS)
         var matched: Pair<KeystoreCredentials, X509Certificate>? = null
@@ -343,7 +359,7 @@ class ApkSignManager(private val context: Context) {
             )
         }
 
-        val material = loadOrCreateKeyMaterial()
+        val material = keystoreOperationsMutex.withLock { loadOrCreateKeyMaterial() }
         val privateKey = material.privateKey
         val cert = material.cert
         val activeAlias = material.credentials.keyAlias
@@ -466,6 +482,11 @@ class ApkSignManager(private val context: Context) {
         val used = rt.totalMemory() - rt.freeMemory()
         return (rt.maxMemory() - used).coerceAtLeast(0L)
     }
+
+    private suspend fun <T> withKeystoreLock(block: () -> T): T =
+        withContext(Dispatchers.IO) {
+            keystoreOperationsMutex.withLock(block)
+        }
 
     private fun Throwable.hasOutOfMemoryCause(): Boolean {
         var curr: Throwable? = this
