@@ -56,6 +56,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import nawv.data.model.GitHubLatestRelease
+import nawv.data.model.GitHubReleaseAsset
+import nawv.data.model.SavedGitHubRepo
+import nawv.ui.GitHubImportUiState
+import nawv.ui.NawvDeepLink
+import nawv.ui.NawvDeepLinkParser
 import nawv.ui.RemoteDownloadUiState
 import nawv.ui.components.GitHubPillBadge
 import nawv.ui.components.GitHubPrimaryButton
@@ -68,6 +74,7 @@ import java.net.URI
 
 private enum class ImportProtocol {
     NONE,
+    NAWV,
     FILE,
     HTTP,
     UNIMPLEMENTED
@@ -84,6 +91,15 @@ private fun parseImportLink(raw: String): ParsedImportLink {
     val trimmed = raw.trim()
     val lower = trimmed.lowercase()
     return when {
+        lower.startsWith("nawv://") -> {
+            val label = when (NawvDeepLinkParser.parse(trimmed)) {
+                is NawvDeepLink.GitHubRepoLatest -> "NAWV · GITHUB"
+                is NawvDeepLink.DownloadUrl -> "NAWV · DOWNLOAD"
+                is NawvDeepLink.OpenTab -> "NAWV · NAV"
+                is NawvDeepLink.Invalid -> "NAWV · INVALID"
+            }
+            ParsedImportLink(ImportProtocol.NAWV, label)
+        }
         lower.startsWith("file://") -> {
             val pathPart = lower.substringBefore('?').substringBefore('#')
             when {
@@ -128,10 +144,20 @@ fun ImportScreen(
     isExtractingZip: Boolean = false,
     remoteDownload: RemoteDownloadUiState = RemoteDownloadUiState(),
     prefilledUrl: String? = null,
+    savedGitHubRepos: List<SavedGitHubRepo> = emptyList(),
+    gitHubImportState: GitHubImportUiState = GitHubImportUiState(),
     onConsumePrefilledUrl: () -> Unit = {},
     onPickLocalApk: (Uri) -> Unit,
     onImportZipFile: (file: File, onError: (String) -> Unit) -> Unit = { _, _ -> },
     onDownloadRemoteUrl: (url: String, onError: (String) -> Unit) -> Unit = { _, _ -> },
+    onOpenNawvUrl: (url: String, onError: (String) -> Unit) -> Unit = { _, _ -> },
+    onAddAndDownloadGitHubRepo: (owner: String, repo: String, onError: (String) -> Unit) -> Unit = { _, _, _ -> },
+    onDownloadLatestGitHubRepo: (SavedGitHubRepo) -> Unit = {},
+    onPickGitHubAssets: (SavedGitHubRepo) -> Unit = {},
+    onRemoveGitHubRepo: (owner: String, repo: String) -> Unit = { _, _ -> },
+    onSelectGitHubAsset: (GitHubLatestRelease, GitHubReleaseAsset) -> Unit = { _, _ -> },
+    onDismissGitHubAssetPicker: () -> Unit = {},
+    onClearGitHubError: () -> Unit = {},
     onCancelRemoteDownload: () -> Unit = {},
     onNotify: (String) -> Unit
 ) {
@@ -141,8 +167,9 @@ fun ImportScreen(
     var inlineError by rememberSaveable { mutableStateOf<String?>(null) }
     val parsedLink = remember(urlText) { parseImportLink(urlText) }
     val isHttpLink = parsedLink.protocol == ImportProtocol.HTTP
+    val isNawvLink = parsedLink.protocol == ImportProtocol.NAWV
     val isUnimplemented = parsedLink.protocol == ImportProtocol.UNIMPLEMENTED
-    val isBusy = isExtractingZip || remoteDownload.isDownloading
+    val isBusy = isExtractingZip || remoteDownload.isDownloading || gitHubImportState.isFetchingRelease
 
     LaunchedEffect(prefilledUrl) {
         if (!prefilledUrl.isNullOrBlank()) {
@@ -160,11 +187,13 @@ fun ImportScreen(
 
     val actionLabel = when {
         remoteDownload.isDownloading -> "Downloading…"
+        gitHubImportState.isFetchingRelease -> "Fetching…"
         isExtractingZip -> "Extracting…"
+        isNawvLink -> "Open"
         isHttpLink || isUnimplemented -> "Download"
         else -> "Import"
     }
-    val actionIcon = if (isHttpLink || isUnimplemented) Icons.Filled.Download else Icons.Filled.FileOpen
+    val actionIcon = if (isHttpLink || isUnimplemented || isNawvLink) Icons.Filled.Download else Icons.Filled.FileOpen
 
     val apkPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -219,6 +248,11 @@ fun ImportScreen(
                         }
                     }
             }
+            ImportProtocol.NAWV -> {
+                onOpenNawvUrl(trimmed) { errMsg ->
+                    inlineError = errMsg
+                }
+            }
             ImportProtocol.HTTP -> {
                 onDownloadRemoteUrl(trimmed) { errMsg ->
                     inlineError = errMsg
@@ -234,7 +268,7 @@ fun ImportScreen(
                 onNotify(msg)
             }
             ImportProtocol.NONE -> {
-                val msg = "Enter a valid http://, https://, or file:// link."
+                val msg = "Enter a valid nawv://, http://, https://, or file:// link."
                 inlineError = msg
                 onNotify(msg)
             }
@@ -264,7 +298,7 @@ fun ImportScreen(
                 color = gh.inkPrimary
             )
             Text(
-                text = "Local .apk, file://, or http/https link (ftp/magnet coming soon)",
+                text = "Local .apk, nawv://, GitHub repo, file://, or http/https link",
                 style = MaterialTheme.typography.bodySmall,
                 color = gh.inkMuted
             )
@@ -344,7 +378,8 @@ fun ImportScreen(
                     enter = fadeIn(),
                     exit = fadeOut()
                 ) {
-                    val isWarning = parsedLink.protocol == ImportProtocol.UNIMPLEMENTED
+                    val isWarning = parsedLink.protocol == ImportProtocol.UNIMPLEMENTED ||
+                        parsedLink.badgeLabel == "NAWV · INVALID"
                     GitHubPillBadge(
                         text = parsedLink.badgeLabel,
                         textColor = if (isWarning) gh.warning else gh.accentBright,
@@ -362,7 +397,7 @@ fun ImportScreen(
                 },
                 placeholder = {
                     Text(
-                        text = "https://, http://, or file:// link",
+                        text = "nawv://, https://, http://, or file:// link",
                         style = MonoDetailStyle.copy(fontSize = 12.sp),
                         color = gh.inkMuted
                     )
@@ -505,6 +540,12 @@ fun ImportScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = gh.inkSecondary
                 )
+            } else if (isNawvLink && !remoteDownload.isDownloading && !gitHubImportState.isFetchingRelease) {
+                Text(
+                    text = "Opens nawv:// deep link — supports GitHub repos, direct HTTP/HTTPS downloads, and app tabs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = gh.inkSecondary
+                )
             }
 
             Spacer(modifier = Modifier.height(2.dp))
@@ -556,5 +597,20 @@ fun ImportScreen(
                 }
             }
         }
+
+        HorizontalDivider(thickness = 0.75.dp, color = gh.border)
+
+        GitHubRepoImportSection(
+            savedRepos = savedGitHubRepos,
+            gitHubState = gitHubImportState,
+            isDownloading = remoteDownload.isDownloading || isExtractingZip,
+            onAddAndDownload = onAddAndDownloadGitHubRepo,
+            onDownloadLatest = onDownloadLatestGitHubRepo,
+            onPickAssets = onPickGitHubAssets,
+            onRemoveRepo = onRemoveGitHubRepo,
+            onSelectAsset = onSelectGitHubAsset,
+            onDismissAssetPicker = onDismissGitHubAssetPicker,
+            onClearError = onClearGitHubError
+        )
     }
 }

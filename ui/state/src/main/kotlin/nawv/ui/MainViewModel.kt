@@ -14,7 +14,11 @@ import nawv.appops.PackageController
 import nawv.appops.PackageScope
 import nawv.data.local.NawvSettings
 import nawv.data.local.SettingsDataStore
+import nawv.data.model.GitHubLatestRelease
+import nawv.data.model.GitHubReleaseAsset
+import nawv.data.model.GitHubRepoRef
 import nawv.data.model.NawvHomeTab
+import nawv.data.model.SavedGitHubRepo
 import nawv.installer.AndroidPackageController
 import nawv.installer.ApkInstallManager
 import nawv.installer.InstallEventBus
@@ -89,6 +93,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _prefilledImportUrl = MutableStateFlow<String?>(null)
     val prefilledImportUrl: StateFlow<String?> = _prefilledImportUrl.asStateFlow()
+
+    private val _gitHubImportState = MutableStateFlow(GitHubImportUiState())
+    val gitHubImportState: StateFlow<GitHubImportUiState> = _gitHubImportState.asStateFlow()
+    private var activeGitHubFetchJob: Job? = null
 
     val byoApk: ByoApkController = ByoApkController(
         application = application,
@@ -275,8 +283,165 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun handleNawvUrl(rawUrl: String, onError: (String) -> Unit = {}) {
+        when (val parsed = NawvDeepLinkParser.parse(rawUrl)) {
+            is NawvDeepLink.GitHubRepoLatest -> {
+                selectHomeTab(NawvHomeTab.IMPORT)
+                addAndDownloadGitHubRepo(
+                    rawOwner = parsed.ref.owner,
+                    rawRepo = parsed.ref.repo,
+                    onError = onError
+                )
+            }
+            is NawvDeepLink.DownloadUrl -> {
+                selectHomeTab(NawvHomeTab.IMPORT)
+                _prefilledImportUrl.value = parsed.url
+                downloadFromUrl(parsed.url, onError = onError)
+            }
+            is NawvDeepLink.OpenTab -> {
+                selectHomeTab(parsed.tab)
+            }
+            is NawvDeepLink.Invalid -> {
+                selectHomeTab(NawvHomeTab.IMPORT)
+                onError(parsed.reason)
+                showToast(parsed.reason)
+            }
+        }
+    }
+
+    fun dismissGitHubAssetPicker() {
+        _gitHubImportState.update { it.copy(latestRelease = null) }
+    }
+
+    fun clearGitHubImportError() {
+        _gitHubImportState.update { it.copy(errorMessage = null) }
+    }
+
+    fun addAndDownloadGitHubRepo(
+        rawOwner: String,
+        rawRepo: String,
+        onError: (String) -> Unit = {}
+    ) {
+        val ref = GitHubRepoRef.create(rawOwner, rawRepo)
+            ?: GitHubRepoRef.parseFromText(rawOwner)
+        if (ref == null) {
+            val msg = "Enter a valid GitHub username and repository name."
+            _gitHubImportState.update { it.copy(errorMessage = msg) }
+            onError(msg)
+            showToast(msg)
+            return
+        }
+        fetchAndDownloadGitHubRelease(ref = ref, showPickerOnly = false, onError = onError)
+    }
+
+    fun refreshAndDownloadGitHubRepo(
+        saved: SavedGitHubRepo,
+        showPickerOnly: Boolean = false,
+        onError: (String) -> Unit = {}
+    ) {
+        val ref = GitHubRepoRef.create(saved.owner, saved.repo) ?: return
+        fetchAndDownloadGitHubRelease(ref = ref, showPickerOnly = showPickerOnly, onError = onError)
+    }
+
+    fun downloadGitHubAsset(release: GitHubLatestRelease, asset: GitHubReleaseAsset) {
+        _gitHubImportState.update { it.copy(latestRelease = null, errorMessage = null) }
+        viewModelScope.launch {
+            settingsStore.upsertSavedGitHubRepo(
+                SavedGitHubRepo(
+                    owner = release.owner,
+                    repo = release.repo,
+                    lastTagName = release.tagName,
+                    lastAssetName = asset.name,
+                    lastAssetSizeBytes = asset.sizeBytes,
+                    lastPublishedAt = release.publishedAt,
+                    addedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
+        _prefilledImportUrl.value = asset.downloadUrl
+        downloadFromUrl(asset.downloadUrl) { errMsg ->
+            _gitHubImportState.update { it.copy(errorMessage = errMsg) }
+        }
+    }
+
+    fun removeSavedGitHubRepo(owner: String, repo: String) {
+        viewModelScope.launch {
+            settingsStore.removeSavedGitHubRepo(owner, repo)
+            showToast("Removed $owner/$repo")
+        }
+    }
+
+    private fun fetchAndDownloadGitHubRelease(
+        ref: GitHubRepoRef,
+        showPickerOnly: Boolean,
+        onError: (String) -> Unit
+    ) {
+        activeGitHubFetchJob?.cancel()
+        _gitHubImportState.value = GitHubImportUiState(
+            isFetchingRelease = true,
+            activeRepoKey = ref.storageKey,
+            latestRelease = null,
+            errorMessage = null
+        )
+
+        activeGitHubFetchJob = viewModelScope.launch {
+            val result = runCatching { GitHubReleaseClient.fetchLatestRelease(ref) }
+            activeGitHubFetchJob = null
+            result.onSuccess { release ->
+                val preferred = GitHubReleaseClient.choosePreferredAsset(
+                    release = release,
+                    supportedAbis = _uiState.value.deviceAbis
+                )
+                settingsStore.upsertSavedGitHubRepo(
+                    SavedGitHubRepo(
+                        owner = release.owner,
+                        repo = release.repo,
+                        lastTagName = release.tagName,
+                        lastAssetName = preferred?.name.orEmpty(),
+                        lastAssetSizeBytes = preferred?.sizeBytes ?: 0L,
+                        lastPublishedAt = release.publishedAt,
+                        addedAtMillis = System.currentTimeMillis()
+                    )
+                )
+
+                if (release.assets.isEmpty()) {
+                    val msg = "${release.fullName} ${release.tagName} has no APK or ZIP assets."
+                    _gitHubImportState.value = GitHubImportUiState(errorMessage = msg)
+                    onError(msg)
+                    showToast(msg)
+                    return@onSuccess
+                }
+
+                if (showPickerOnly && release.assets.size > 1) {
+                    _gitHubImportState.value = GitHubImportUiState(latestRelease = release)
+                    return@onSuccess
+                }
+
+                val target = preferred ?: release.assets.first()
+                _gitHubImportState.value = GitHubImportUiState()
+                val tagLabel = release.tagName.ifBlank { "latest" }
+                showToast("Fetching ${release.fullName} $tagLabel (${target.name})")
+                _prefilledImportUrl.value = target.downloadUrl
+                downloadFromUrl(target.downloadUrl) { errMsg ->
+                    _gitHubImportState.update { it.copy(errorMessage = errMsg) }
+                    onError(errMsg)
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                val msg = err.message ?: "Failed to fetch latest release from GitHub."
+                _gitHubImportState.value = GitHubImportUiState(errorMessage = msg)
+                onError(msg)
+                showToast(msg)
+            }
+        }
+    }
+
     fun handleSharedText(rawText: String) {
         val extracted = RemoteUrlDownloader.extractSupportedUrl(rawText) ?: rawText.trim()
+        if (NawvDeepLinkParser.isNawvScheme(extracted)) {
+            handleNawvUrl(extracted)
+            return
+        }
         selectHomeTab(NawvHomeTab.IMPORT)
         _prefilledImportUrl.value = extracted
         when {
@@ -286,7 +451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             extracted.startsWith("file://", ignoreCase = true) -> {
                 showToast("Link loaded — tap Import")
             }
-            else -> showToast("Shared text is not a supported http/https URL")
+            else -> showToast("Shared text is not a supported nawv:// or http/https URL")
         }
     }
 

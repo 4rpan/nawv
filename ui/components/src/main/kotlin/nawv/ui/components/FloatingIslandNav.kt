@@ -1,11 +1,12 @@
 package nawv.ui.components
 
-import android.view.ViewTreeObserver
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,7 +24,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -43,31 +43,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.layer.GraphicsLayer
-import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -75,16 +64,10 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import nawv.data.model.NawvHomeTab
 import nawv.ui.theme.LocalGitHubColors
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.conflate
-import kotlin.math.roundToInt
 
 private data class NavTabVisual(
     val tab: NawvHomeTab,
@@ -116,94 +99,62 @@ private val NawvNavTabs = listOf(
 )
 
 /**
- * Frosted-glass floating-island bottom navigation bar with a cross-version
- * real-time backdrop blur (works on all Android versions) and a spring-snapping
- * directional sliding pill indicator.
+ * Optical frosted-glass floating-island bottom navigation bar with zero-readback
+ * GPU-composited animations and support for an unselected initial state (`activeTab = null`).
  */
 @Composable
 fun FloatingIslandBottomBar(
-    activeTab: NawvHomeTab,
+    activeTab: NawvHomeTab?,
     onSelectTab: (NawvHomeTab) -> Unit,
-    modifier: Modifier = Modifier,
-    backdropLayer: GraphicsLayer? = null,
-    backdropCoordinatesProvider: (() -> LayoutCoordinates?)? = null
+    modifier: Modifier = Modifier
 ) {
     val gh = LocalGitHubColors.current
     val islandShape = RoundedCornerShape(32.dp)
-    val selectedIndex = NawvNavTabs.indexOfFirst { it.tab == activeTab }.coerceAtLeast(0)
-
-    val view = LocalView.current
-    val density = LocalDensity.current
-    val layoutDirection = LocalLayoutDirection.current
-    val blurRadius = 24.dp
-    val blurRadiusPx = remember(density) { with(density) { blurRadius.toPx() } }
-
-    var barCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var blurredFrame by remember { mutableStateOf<BlurredBackdropFrame?>(null) }
-
-    val sampleLayer = rememberGraphicsLayer()
-    val blurEngine = remember { CrossVersionBackdropBlurEngine(downsampleFactor = 6) }
-    val frameSignal = remember {
-        MutableSharedFlow<Unit>(
-            replay = 1,
-            extraBufferCapacity = 1,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST
-        )
+    val selectedIndex = if (activeTab != null) {
+        NawvNavTabs.indexOfFirst { it.tab == activeTab }.coerceAtLeast(0)
+    } else {
+        null
     }
 
-    val hasLiveBackdrop = backdropLayer != null && backdropCoordinatesProvider != null
+    val indicatorSlot = remember { Animatable(selectedIndex?.toFloat() ?: 0f) }
+    var hadSelection by remember { mutableStateOf(selectedIndex != null) }
 
-    DisposableEffect(view, hasLiveBackdrop) {
-        if (!hasLiveBackdrop) {
-            onDispose {}
-        } else {
-            val drawListener = ViewTreeObserver.OnDrawListener {
-                frameSignal.tryEmit(Unit)
-            }
-            val observer = view.viewTreeObserver
-            if (observer.isAlive) {
-                observer.addOnDrawListener(drawListener)
-                frameSignal.tryEmit(Unit)
-            }
-            onDispose {
-                val currentObserver = view.viewTreeObserver
-                if (currentObserver.isAlive) {
-                    currentObserver.removeOnDrawListener(drawListener)
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(hasLiveBackdrop, backdropLayer, blurRadiusPx, density, layoutDirection) {
-        if (!hasLiveBackdrop || backdropLayer == null || backdropCoordinatesProvider == null) {
-            blurredFrame = null
+    LaunchedEffect(selectedIndex) {
+        if (selectedIndex == null) {
+            hadSelection = false
             return@LaunchedEffect
         }
-        frameSignal.conflate().collect {
-            withFrameNanos {}
-            val barCoords = barCoordinates
-            val srcCoords = backdropCoordinatesProvider()
-            if (barCoords != null && srcCoords != null && barCoords.isAttached && srcCoords.isAttached) {
-                val offsetInBackdrop = srcCoords.localPositionOf(barCoords, Offset.Zero)
-                val updated = blurEngine.captureAndBlur(
-                    sampleLayer = sampleLayer,
-                    backdropLayer = backdropLayer,
-                    barOffset = offsetInBackdrop,
-                    pillWidthPx = barCoords.size.width.toFloat(),
-                    pillHeightPx = barCoords.size.height.toFloat(),
-                    blurRadiusPx = blurRadiusPx,
-                    density = density,
-                    layoutDirection = layoutDirection
+        if (!hadSelection) {
+            // Snap directly to the initial target slot (e.g. Explore) so it fades/scales in place.
+            indicatorSlot.snapTo(selectedIndex.toFloat())
+            hadSelection = true
+        } else {
+            indicatorSlot.animateTo(
+                targetValue = selectedIndex.toFloat(),
+                animationSpec = spring(
+                    dampingRatio = 0.78f,
+                    stiffness = 440f
                 )
-                if (updated != null) {
-                    blurredFrame = updated
-                }
-            }
+            )
         }
     }
 
-    val topHighlight = Color.White.copy(alpha = 0.24f)
-    val outerBorder = gh.border.copy(alpha = 0.56f)
+    val indicatorAlpha by animateFloatAsState(
+        targetValue = if (selectedIndex != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "island_indicator_alpha"
+    )
+    val indicatorScale by animateFloatAsState(
+        targetValue = if (selectedIndex != null) 1f else 0.86f,
+        animationSpec = spring(
+            dampingRatio = 0.72f,
+            stiffness = 380f
+        ),
+        label = "island_indicator_scale"
+    )
+
+    val topHighlight = Color.White.copy(alpha = 0.22f)
+    val outerBorder = gh.border.copy(alpha = 0.68f)
 
     Box(
         modifier = modifier
@@ -217,61 +168,36 @@ fun FloatingIslandBottomBar(
                 .widthIn(max = 420.dp)
                 .fillMaxWidth()
                 .height(64.dp)
-                .onGloballyPositioned { coords ->
-                    barCoordinates = coords
-                    if (hasLiveBackdrop) {
-                        frameSignal.tryEmit(Unit)
-                    }
-                }
                 .shadow(
                     elevation = 16.dp,
                     shape = islandShape,
-                    ambientColor = Color.Black.copy(alpha = 0.45f),
-                    spotColor = Color.Black.copy(alpha = 0.38f)
+                    ambientColor = Color.Black.copy(alpha = 0.50f),
+                    spotColor = Color.Black.copy(alpha = 0.44f)
                 )
                 .clip(islandShape)
         ) {
-            // Cross-version blurred backdrop sampled from the live content behind the bar.
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .drawBehind {
-                        val frame = blurredFrame ?: return@drawBehind
-                        val pad = frame.padPx
-                        drawImage(
-                            image = frame.bitmap,
-                            dstOffset = IntOffset((-pad).roundToInt(), (-pad).roundToInt()),
-                            dstSize = IntSize(
-                                width = (size.width + pad * 2f).roundToInt(),
-                                height = (size.height + pad * 2f).roundToInt()
-                            ),
-                            filterQuality = FilterQuality.Medium
-                        )
-                    }
-            )
-
-            // Translucent glass tint so the blurred live backdrop shines clearly through.
+            // Layered translucent dark glass fill (zero GPU->CPU readback stalls)
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .background(
                         Brush.verticalGradient(
                             listOf(
-                                gh.surfaceOverlay.copy(alpha = 0.28f),
-                                gh.canvasDeep.copy(alpha = 0.40f)
+                                gh.surfaceOverlay.copy(alpha = 0.88f),
+                                gh.canvasDeep.copy(alpha = 0.94f)
                             )
                         )
                     )
             )
 
-            // Subtle upper specular sheen for crisp optical glass depth.
+            // Subtle upper specular sheen for crisp optical glass depth
             Box(
                 modifier = Modifier
                     .matchParentSize()
                     .background(
                         Brush.verticalGradient(
-                            0.0f to Color.White.copy(alpha = 0.11f),
-                            0.44f to Color.Transparent,
+                            0.0f to Color.White.copy(alpha = 0.10f),
+                            0.42f to Color.White.copy(alpha = 0.015f),
                             1.0f to Color.Transparent
                         )
                     )
@@ -291,22 +217,19 @@ fun FloatingIslandBottomBar(
                         .fillMaxSize()
                         .padding(horizontal = 6.dp, vertical = 5.dp)
                 ) {
+                    val density = LocalDensity.current
                     val tabCount = NawvNavTabs.size.coerceAtLeast(1)
                     val slotWidth = maxWidth / tabCount
-                    val indicatorOffset by animateDpAsState(
-                        targetValue = slotWidth * selectedIndex,
-                        animationSpec = spring(
-                            dampingRatio = 0.74f,
-                            stiffness = Spring.StiffnessMedium
-                        ),
-                        label = "island_indicator_slide"
-                    )
+                    val slotWidthPx = with(density) { slotWidth.toPx() }
 
-                    // Shared directional sliding pill indicator
+                    // Pure GPU-translated sliding pill indicator (never triggers relayout)
                     Box(
                         modifier = Modifier
-                            .offset {
-                                IntOffset(x = indicatorOffset.toPx().roundToInt(), y = 0)
+                            .graphicsLayer {
+                                translationX = indicatorSlot.value * slotWidthPx
+                                alpha = indicatorAlpha
+                                scaleX = indicatorScale
+                                scaleY = indicatorScale
                             }
                             .width(slotWidth)
                             .fillMaxHeight()
@@ -315,7 +238,7 @@ fun FloatingIslandBottomBar(
                             .background(
                                 Brush.verticalGradient(
                                     listOf(
-                                        gh.accent.copy(alpha = 0.16f),
+                                        gh.accent.copy(alpha = 0.18f),
                                         gh.accent.copy(alpha = 0.08f)
                                     )
                                 )
@@ -324,8 +247,8 @@ fun FloatingIslandBottomBar(
                                 width = 0.85.dp,
                                 brush = Brush.verticalGradient(
                                     listOf(
-                                        gh.accent.copy(alpha = 0.42f),
-                                        gh.inkSecondary.copy(alpha = 0.18f)
+                                        gh.accent.copy(alpha = 0.46f),
+                                        gh.inkSecondary.copy(alpha = 0.16f)
                                     )
                                 ),
                                 shape = RoundedCornerShape(26.dp)
@@ -338,7 +261,7 @@ fun FloatingIslandBottomBar(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         NawvNavTabs.forEach { item ->
-                            val isSelected = item.tab == activeTab
+                            val isSelected = activeTab == item.tab
                             FloatingIslandNavItem(
                                 visual = item,
                                 isSelected = isSelected,
@@ -365,12 +288,12 @@ private fun FloatingIslandNavItem(
     val isPressed by interactionSource.collectIsPressedAsState()
     val contentColor by animateColorAsState(
         targetValue = if (isSelected) gh.inkPrimary else gh.inkMuted,
-        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "island_item_fg"
     )
     val iconColor by animateColorAsState(
         targetValue = if (isSelected) gh.accentBright else gh.inkMuted,
-        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "island_icon_fg"
     )
     val itemScale by animateFloatAsState(
@@ -382,10 +305,10 @@ private fun FloatingIslandNavItem(
         label = "island_item_scale"
     )
     val iconScale by animateFloatAsState(
-        targetValue = if (isSelected) 1.10f else 1f,
+        targetValue = if (isSelected) 1.08f else 1f,
         animationSpec = spring(
-            dampingRatio = 0.68f,
-            stiffness = Spring.StiffnessMedium
+            dampingRatio = 0.72f,
+            stiffness = 420f
         ),
         label = "island_icon_scale"
     )
@@ -446,25 +369,59 @@ private fun FloatingIslandNavItem(
 
 /**
  * Adaptive vertical side rail for Expanded (tablet/desktop) window widths
- * with a spring-sliding active indicator.
+ * with a GPU-translated spring-sliding active indicator and unselected initial state support.
  */
 @Composable
 fun NawvAdaptiveNavRail(
-    activeTab: NawvHomeTab,
+    activeTab: NawvHomeTab?,
     onSelectTab: (NawvHomeTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val gh = LocalGitHubColors.current
-    val selectedIndex = NawvNavTabs.indexOfFirst { it.tab == activeTab }.coerceAtLeast(0)
+    val selectedIndex = if (activeTab != null) {
+        NawvNavTabs.indexOfFirst { it.tab == activeTab }.coerceAtLeast(0)
+    } else {
+        null
+    }
     val itemHeight = 64.dp
     val itemGap = 12.dp
-    val indicatorY by animateDpAsState(
-        targetValue = (itemHeight + itemGap) * selectedIndex,
+    val density = LocalDensity.current
+    val stepPx = with(density) { (itemHeight + itemGap).toPx() }
+
+    val indicatorSlot = remember { Animatable(selectedIndex?.toFloat() ?: 0f) }
+    var hadSelection by remember { mutableStateOf(selectedIndex != null) }
+
+    LaunchedEffect(selectedIndex) {
+        if (selectedIndex == null) {
+            hadSelection = false
+            return@LaunchedEffect
+        }
+        if (!hadSelection) {
+            indicatorSlot.snapTo(selectedIndex.toFloat())
+            hadSelection = true
+        } else {
+            indicatorSlot.animateTo(
+                targetValue = selectedIndex.toFloat(),
+                animationSpec = spring(
+                    dampingRatio = 0.78f,
+                    stiffness = 440f
+                )
+            )
+        }
+    }
+
+    val indicatorAlpha by animateFloatAsState(
+        targetValue = if (selectedIndex != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "rail_indicator_alpha"
+    )
+    val indicatorScale by animateFloatAsState(
+        targetValue = if (selectedIndex != null) 1f else 0.86f,
         animationSpec = spring(
-            dampingRatio = 0.74f,
-            stiffness = Spring.StiffnessMedium
+            dampingRatio = 0.72f,
+            stiffness = 380f
         ),
-        label = "rail_indicator_slide"
+        label = "rail_indicator_scale"
     )
 
     Surface(
@@ -482,14 +439,19 @@ fun NawvAdaptiveNavRail(
         ) {
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(x = 0, y = indicatorY.toPx().roundToInt()) }
+                    .graphicsLayer {
+                        translationY = indicatorSlot.value * stepPx
+                        alpha = indicatorAlpha
+                        scaleX = indicatorScale
+                        scaleY = indicatorScale
+                    }
                     .fillMaxWidth()
                     .height(itemHeight)
                     .clip(RoundedCornerShape(16.dp))
                     .background(
                         Brush.verticalGradient(
                             listOf(
-                                gh.accent.copy(alpha = 0.16f),
+                                gh.accent.copy(alpha = 0.18f),
                                 gh.accent.copy(alpha = 0.08f)
                             )
                         )
@@ -498,8 +460,8 @@ fun NawvAdaptiveNavRail(
                         width = 0.85.dp,
                         brush = Brush.verticalGradient(
                             listOf(
-                                gh.accent.copy(alpha = 0.42f),
-                                gh.inkSecondary.copy(alpha = 0.18f)
+                                gh.accent.copy(alpha = 0.46f),
+                                gh.inkSecondary.copy(alpha = 0.16f)
                             )
                         ),
                         shape = RoundedCornerShape(16.dp)
@@ -512,15 +474,15 @@ fun NawvAdaptiveNavRail(
                 verticalArrangement = Arrangement.spacedBy(itemGap)
             ) {
                 NawvNavTabs.forEach { item ->
-                    val isSelected = item.tab == activeTab
+                    val isSelected = activeTab == item.tab
                     val iconFg by animateColorAsState(
                         targetValue = if (isSelected) gh.accentBright else gh.inkMuted,
-                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
                         label = "rail_icon_fg"
                     )
                     val labelFg by animateColorAsState(
                         targetValue = if (isSelected) gh.inkPrimary else gh.inkMuted,
-                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
                         label = "rail_label_fg"
                     )
                     Box(

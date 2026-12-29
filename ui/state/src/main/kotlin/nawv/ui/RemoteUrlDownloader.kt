@@ -44,7 +44,7 @@ object RemoteUrlDownloader {
     private const val ZIP_MIME = "application/zip"
 
     private val SUPPORTED_URL_REGEX = Regex(
-        """(https?://\S+|ftp://\S+|magnet:\?\S+|file://\S+)""",
+        """(nawv://\S+|https?://\S+|ftp://\S+|magnet:\?\S+|file://\S+)""",
         setOf(RegexOption.IGNORE_CASE)
     )
 

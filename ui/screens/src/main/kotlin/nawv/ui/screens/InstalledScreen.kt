@@ -47,8 +47,8 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -91,7 +91,8 @@ fun InstalledScreen(
     managedOnly: Boolean = true,
     showHeaderSettingsIcon: Boolean = false,
     onExploreClick: () -> Unit = {},
-    onImportClick: () -> Unit = {}
+    onImportClick: () -> Unit = {},
+    isActive: Boolean = true
 ) {
     val gh = LocalGitHubColors.current
     val p = rememberAppStorePalette()
@@ -100,19 +101,35 @@ fun InstalledScreen(
         mutableStateOf(if (managedOnly) PackageScope.MANAGED else PackageScope.USER)
     }
     var refreshTrigger by remember { mutableStateOf(0) }
+    var hasResumedOnce by remember { mutableStateOf(false) }
+    var wasActive by remember { mutableStateOf(isActive) }
+    val packagesByScope = remember { mutableStateMapOf<PackageScope, List<ManagedPackageInfo>>() }
+    val packages = packagesByScope[selectedScope].orEmpty()
 
-    val packages by produceState<List<ManagedPackageInfo>>(
-        initialValue = emptyList(),
-        selectedScope,
-        refreshTrigger
-    ) {
-        value = withContext(Dispatchers.IO) {
-            runCatching { onLoadPackages(selectedScope) }.getOrDefault(emptyList())
+    LaunchedEffect(selectedScope, refreshTrigger) {
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching { onLoadPackages(selectedScope) }.getOrNull()
+        }
+        if (loaded != null) {
+            packagesByScope[selectedScope] = loaded
         }
     }
 
+    LaunchedEffect(isActive) {
+        if (isActive && !wasActive) {
+            refreshTrigger++
+        }
+        wasActive = isActive
+    }
+
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
-        refreshTrigger++
+        if (hasResumedOnce) {
+            if (isActive) {
+                refreshTrigger++
+            }
+        } else {
+            hasResumedOnce = true
+        }
     }
 
     val filteredPackages = remember(packages, query) {

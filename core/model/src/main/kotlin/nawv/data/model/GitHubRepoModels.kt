@@ -1,0 +1,120 @@
+package nawv.data.model
+
+data class GitHubRepoRef(
+    val owner: String,
+    val repo: String
+) {
+    val fullName: String get() = "$owner/$repo"
+    val storageKey: String get() = "${owner.lowercase()}/${repo.lowercase()}"
+
+    companion object {
+        private val OWNER_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+        private val REPO_REGEX = Regex("^[A-Za-z0-9._-]{1,100}$")
+
+        fun isValidOwner(raw: String): Boolean = OWNER_REGEX.matches(raw.trim())
+
+        fun isValidRepo(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed == "." || trimmed == "..") return false
+            return REPO_REGEX.matches(trimmed)
+        }
+
+        fun create(rawOwner: String, rawRepo: String): GitHubRepoRef? {
+            val owner = rawOwner.trim().removePrefix("@")
+            val repo = rawRepo.trim().removeSuffix(".git").removeSuffix("/")
+            if (!isValidOwner(owner) || !isValidRepo(repo)) return null
+            return GitHubRepoRef(owner = owner, repo = repo)
+        }
+
+        /**
+         * Parses user input like "owner/repo", "https://github.com/owner/repo",
+         * or "https://github.com/owner/repo/releases/latest" into a validated [GitHubRepoRef].
+         */
+        fun parseFromText(raw: String): GitHubRepoRef? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val withoutScheme = when {
+                trimmed.startsWith("https://github.com/", ignoreCase = true) ->
+                    trimmed.substring("https://github.com/".length)
+                trimmed.startsWith("http://github.com/", ignoreCase = true) ->
+                    trimmed.substring("http://github.com/".length)
+                trimmed.startsWith("github.com/", ignoreCase = true) ->
+                    trimmed.substring("github.com/".length)
+                else -> trimmed
+            }
+            val cleaned = withoutScheme
+                .substringBefore('?')
+                .substringBefore('#')
+                .trim('/')
+            val segments = cleaned.split('/').filter { it.isNotEmpty() }
+            if (segments.size < 2) return null
+            return create(segments[0], segments[1])
+        }
+    }
+}
+
+data class GitHubReleaseAsset(
+    val name: String,
+    val downloadUrl: String,
+    val sizeBytes: Long,
+    val contentType: String
+) {
+    val isApk: Boolean get() = name.endsWith(".apk", ignoreCase = true)
+    val isZip: Boolean get() = name.endsWith(".zip", ignoreCase = true)
+}
+
+data class GitHubLatestRelease(
+    val owner: String,
+    val repo: String,
+    val tagName: String,
+    val releaseName: String,
+    val publishedAt: String,
+    val htmlUrl: String,
+    val assets: List<GitHubReleaseAsset>
+) {
+    val fullName: String get() = "$owner/$repo"
+}
+
+data class SavedGitHubRepo(
+    val owner: String,
+    val repo: String,
+    val lastTagName: String = "",
+    val lastAssetName: String = "",
+    val lastAssetSizeBytes: Long = 0L,
+    val lastPublishedAt: String = "",
+    val addedAtMillis: Long = 0L
+) {
+    val fullName: String get() = "$owner/$repo"
+    val storageKey: String get() = "${owner.lowercase()}/${repo.lowercase()}"
+
+    fun encode(): String {
+        // Tab-delimited, sanitized so values cannot inject separators or newlines.
+        fun clean(v: String): String = v.replace(Regex("[\t\r\n]+"), " ").trim()
+        return listOf(
+            clean(owner),
+            clean(repo),
+            clean(lastTagName),
+            clean(lastAssetName),
+            lastAssetSizeBytes.coerceAtLeast(0L).toString(),
+            clean(lastPublishedAt),
+            addedAtMillis.coerceAtLeast(0L).toString()
+        ).joinToString("\t")
+    }
+
+    companion object {
+        fun decode(raw: String): SavedGitHubRepo? {
+            val parts = raw.split('\t')
+            if (parts.size < 2) return null
+            val ref = GitHubRepoRef.create(parts[0], parts[1]) ?: return null
+            return SavedGitHubRepo(
+                owner = ref.owner,
+                repo = ref.repo,
+                lastTagName = parts.getOrNull(2).orEmpty(),
+                lastAssetName = parts.getOrNull(3).orEmpty(),
+                lastAssetSizeBytes = parts.getOrNull(4)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
+                lastPublishedAt = parts.getOrNull(5).orEmpty(),
+                addedAtMillis = parts.getOrNull(6)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            )
+        }
+    }
+}

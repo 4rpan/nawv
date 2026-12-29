@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import nawv.data.model.SavedGitHubRepo
 
 private val Context.nawvDataStore by preferencesDataStore(name = "nawv_prefs")
 
@@ -19,7 +20,8 @@ data class NawvSettings(
     val signedBuildCount: Int = 0,
     val downloadsFolderUri: String = "",
     val extraScanFolderUris: Set<String> = emptySet(),
-    val installedByAppPackages: Set<String> = emptySet()
+    val installedByAppPackages: Set<String> = emptySet(),
+    val savedGitHubRepos: List<SavedGitHubRepo> = emptyList()
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -32,6 +34,7 @@ class SettingsDataStore(private val context: Context) {
         val DOWNLOADS_FOLDER_URI = stringPreferencesKey("downloads_folder_uri")
         val EXTRA_SCAN_FOLDER_URIS = stringSetPreferencesKey("extra_scan_folder_uris")
         val INSTALLED_BY_APP_PACKAGES = stringSetPreferencesKey("installed_by_app_packages")
+        val SAVED_GITHUB_REPOS = stringSetPreferencesKey("saved_github_repos")
     }
 
     val settingsFlow: Flow<NawvSettings> = context.nawvDataStore.data.map { prefs ->
@@ -46,7 +49,11 @@ class SettingsDataStore(private val context: Context) {
             signedBuildCount = prefs[Keys.SIGNED_COUNT] ?: 0,
             downloadsFolderUri = prefs[Keys.DOWNLOADS_FOLDER_URI] ?: "",
             extraScanFolderUris = prefs[Keys.EXTRA_SCAN_FOLDER_URIS] ?: emptySet(),
-            installedByAppPackages = prefs[Keys.INSTALLED_BY_APP_PACKAGES] ?: emptySet()
+            installedByAppPackages = prefs[Keys.INSTALLED_BY_APP_PACKAGES] ?: emptySet(),
+            savedGitHubRepos = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+                .distinctBy { it.storageKey }
+                .sortedByDescending { it.addedAtMillis }
         )
     }
 
@@ -110,6 +117,35 @@ class SettingsDataStore(private val context: Context) {
         context.nawvDataStore.edit { prefs ->
             val current = prefs[Keys.INSTALLED_BY_APP_PACKAGES] ?: emptySet()
             prefs[Keys.INSTALLED_BY_APP_PACKAGES] = current - normalized
+        }
+    }
+
+    suspend fun upsertSavedGitHubRepo(repo: SavedGitHubRepo) {
+        context.nawvDataStore.edit { prefs ->
+            val existing = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+                .filterNot { it.storageKey == repo.storageKey }
+            val preservedAddedAt = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+                .firstOrNull { it.storageKey == repo.storageKey }
+                ?.addedAtMillis
+                ?.takeIf { it > 0L }
+                ?: repo.addedAtMillis.takeIf { it > 0L }
+                ?: System.currentTimeMillis()
+            val updated = repo.copy(addedAtMillis = preservedAddedAt)
+            prefs[Keys.SAVED_GITHUB_REPOS] = (existing + updated).map { it.encode() }.toSet()
+        }
+    }
+
+    suspend fun removeSavedGitHubRepo(owner: String, repo: String) {
+        val targetKey = "${owner.trim().lowercase()}/${repo.trim().lowercase()}"
+        context.nawvDataStore.edit { prefs ->
+            val updated = (prefs[Keys.SAVED_GITHUB_REPOS] ?: emptySet())
+                .mapNotNull(SavedGitHubRepo::decode)
+                .filterNot { it.storageKey == targetKey }
+                .map { it.encode() }
+                .toSet()
+            prefs[Keys.SAVED_GITHUB_REPOS] = updated
         }
     }
 }
