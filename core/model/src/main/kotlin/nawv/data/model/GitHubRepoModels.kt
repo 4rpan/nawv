@@ -136,6 +136,17 @@ data class SavedGitHubRepo(
                     downloadedTagName = "v1.3.2"
                 ),
                 SavedGitHubRepo(
+                    owner = "ImranR98",
+                    repo = "Obtainium",
+                    lastTagName = "v1.1.40",
+                    lastAssetName = "app-release.apk",
+                    lastAssetSizeBytes = 24_900_000L,
+                    lastPublishedAt = formatIsoUtc(nowMillis - 6 * hour),
+                    addedAtMillis = nowMillis - 21 * day,
+                    lastCheckedAtMillis = nowMillis - 35 * 60_000L,
+                    downloadedTagName = "v1.1.38"
+                ),
+                SavedGitHubRepo(
                     owner = "ReVanced",
                     repo = "revanced-manager",
                     lastTagName = "v1.23.1",
@@ -147,14 +158,36 @@ data class SavedGitHubRepo(
                     downloadedTagName = "v1.23.1"
                 ),
                 SavedGitHubRepo(
-                    owner = "ImranR98",
-                    repo = "Obtainium",
-                    lastTagName = "v1.1.40",
-                    lastAssetName = "app-release.apk",
-                    lastAssetSizeBytes = 24_900_000L,
+                    owner = "localsend",
+                    repo = "localsend",
+                    lastTagName = "v1.16.1",
+                    lastAssetName = "LocalSend-1.16.1-android-arm64.apk",
+                    lastAssetSizeBytes = 19_450_000L,
                     lastPublishedAt = formatIsoUtc(nowMillis - 1 * day),
-                    addedAtMillis = nowMillis - 7 * day,
-                    lastCheckedAtMillis = nowMillis - 35 * 60_000L,
+                    addedAtMillis = nowMillis - 10 * day,
+                    lastCheckedAtMillis = nowMillis - 48 * 60_000L,
+                    downloadedTagName = ""
+                ),
+                SavedGitHubRepo(
+                    owner = "termux",
+                    repo = "termux-app",
+                    lastTagName = "v0.118.1",
+                    lastAssetName = "termux-app_v0.118.1+github-arm64.apk",
+                    lastAssetSizeBytes = 101_200_000L,
+                    lastPublishedAt = formatIsoUtc(nowMillis - 12 * day),
+                    addedAtMillis = nowMillis - 8 * day,
+                    lastCheckedAtMillis = nowMillis - 4 * hour,
+                    downloadedTagName = "v0.118.1"
+                ),
+                SavedGitHubRepo(
+                    owner = "GrapheneOS",
+                    repo = "Apps",
+                    lastTagName = "",
+                    lastAssetName = "",
+                    lastAssetSizeBytes = 0L,
+                    lastPublishedAt = "",
+                    addedAtMillis = nowMillis - 3 * day,
+                    lastCheckedAtMillis = 0L,
                     downloadedTagName = ""
                 )
             )

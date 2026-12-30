@@ -77,7 +77,7 @@ class SettingsDataStore(private val context: Context) {
         val INSTALLED_BY_APP_PACKAGES = stringSetPreferencesKey("installed_by_app_packages")
         val SAVED_GITHUB_REPOS = stringSetPreferencesKey("saved_github_repos")
         val DEFAULT_REPOS_SEEDED = booleanPreferencesKey("default_github_repos_seeded")
-        val DEBUG_REPOS_SEEDED = booleanPreferencesKey("debug_github_repos_seeded")
+        val DEBUG_REPOS_SEEDED = booleanPreferencesKey("debug_github_repos_seeded_v2")
         val DOWNLOADED_FILES = stringSetPreferencesKey("downloaded_files")
     }
 

@@ -167,6 +167,9 @@ class LocalExplorerController(
     val uiState: StateFlow<LocalExplorerUiState> = _uiState.asStateFlow()
 
     private var startupPromptShown = false
+    private var debugSeedsEnabled = false
+    private val dismissedDebugEntryIds = mutableSetOf<String>()
+    private val dismissedDebugFolderIds = mutableSetOf<String>()
     private var latestSettings: NawvSettings = NawvSettings()
     private var settingsInitialized = false
     private val zipApkPresenceCache = ConcurrentHashMap<ZipScanCacheKey, Boolean>()
@@ -373,6 +376,23 @@ class LocalExplorerController(
     }
 
     fun removeExtraFolder(uriString: String) {
+        if (uriString == DebugSeedData.DEBUG_FOLDER_URI_PROJECTS) {
+            dismissedDebugFolderIds.add(DebugSeedData.DEBUG_FOLDER_ID_PROJECTS)
+            _uiState.update { state ->
+                val removedId = DebugSeedData.DEBUG_FOLDER_ID_PROJECTS
+                state.copy(
+                    folders = state.folders.filterNot { it.id == removedId },
+                    entries = state.entries.filterNot { it.folderId == removedId },
+                    selectedFolderId = if (state.selectedFolderId == removedId) {
+                        FOLDER_ID_ALL
+                    } else {
+                        state.selectedFolderId
+                    }
+                )
+            }
+            onShowToast("Folder removed")
+            return
+        }
         scope.launch {
             runCatching {
                 val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -393,6 +413,12 @@ class LocalExplorerController(
         }
     }
 
+    fun enableDebugSeeds() {
+        if (debugSeedsEnabled) return
+        debugSeedsEnabled = true
+        rebuildFoldersAndRefresh(latestSettings)
+    }
+
     fun refresh() {
         if (hasStorageAccess()) {
             ensureNawvDirectories()
@@ -404,6 +430,10 @@ class LocalExplorerController(
 
     fun unzipEntry(entry: LocalArchiveEntry) {
         if (entry.type != LocalEntryType.ZIP) return
+        if (DebugSeedData.isDebugId(entry.id)) {
+            onShowToast("Sample archive (debug seed)")
+            return
+        }
         if (entry.id in _uiState.value.unzippingIds) return
 
         scope.launch {
@@ -537,6 +567,10 @@ class LocalExplorerController(
      * and already-signed APKs when the user taps "Install".
      */
     fun installLocalApkDirectly(entry: LocalArchiveEntry) {
+        if (DebugSeedData.isDebugId(entry.id)) {
+            onShowToast("Sample APK (debug seed)")
+            return
+        }
         val path = entry.filePath
         val uriStr = entry.uriString
         if (path == null && uriStr == null) return
@@ -589,6 +623,14 @@ class LocalExplorerController(
      */
     fun deleteInstalledApk(entry: LocalArchiveEntry) {
         if (entry.type != LocalEntryType.APK || !entry.isInstalled) return
+        if (DebugSeedData.isDebugId(entry.id)) {
+            dismissedDebugEntryIds.add(entry.id)
+            _uiState.update { state ->
+                state.copy(entries = state.entries.filterNot { it.id == entry.id })
+            }
+            onShowToast("Deleted ${entry.rawFileName}")
+            return
+        }
         if (entry.id in _uiState.value.deletingIds) return
 
         scope.launch {
@@ -642,7 +684,10 @@ class LocalExplorerController(
                 val removed = mutableSetOf<String>()
                 var failed = 0
                 for (entry in validTargets) {
-                    if (deleteApkEntryFile(entry)) {
+                    if (DebugSeedData.isDebugId(entry.id)) {
+                        dismissedDebugEntryIds.add(entry.id)
+                        removed.add(entry.id)
+                    } else if (deleteApkEntryFile(entry)) {
                         removed.add(entry.id)
                     } else {
                         failed++
@@ -819,7 +864,12 @@ class LocalExplorerController(
                 )
             }
 
-        val allFolders = listOf(allEntry, downloadsFolder, cacheFolder) + customFolders + listOf(nawvFolder)
+        val debugFolders = if (debugSeedsEnabled) {
+            DebugSeedData.customFolders().filterNot { it.id in dismissedDebugFolderIds }
+        } else {
+            emptyList()
+        }
+        val allFolders = listOf(allEntry, downloadsFolder, cacheFolder) + customFolders + debugFolders + listOf(nawvFolder)
         val shouldPrompt = !storageGranted && !startupPromptShown
         if (shouldPrompt) startupPromptShown = true
 
@@ -938,6 +988,15 @@ class LocalExplorerController(
             }
             zipApkPresenceCache.keys.retainAll(activeZipKeys)
             apkMetaCache.keys.retainAll(activeApkKeys)
+            if (debugSeedsEnabled) {
+                val activeFolderIds = folders.mapTo(mutableSetOf()) { it.id }
+                val existingNames = results.mapTo(mutableSetOf()) { it.rawFileName.lowercase() }
+                val debugSeeds = DebugSeedData.exploreEntries()
+                    .filter { it.id !in dismissedDebugEntryIds }
+                    .filter { it.folderId in activeFolderIds }
+                    .filter { it.rawFileName.lowercase() !in existingNames }
+                results.addAll(debugSeeds)
+            }
             results.sortedWith(
                 compareBy<LocalArchiveEntry>(
                     { it.type != LocalEntryType.APK },

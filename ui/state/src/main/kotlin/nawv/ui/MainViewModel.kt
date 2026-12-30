@@ -111,6 +111,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeGitHubFetchJob: Job? = null
     private var hasCheckedTrackedReposOnImportOpen = false
     private var hasAppliedDebugSeeds = false
+    private var debugSeedsEnabled = false
 
     private val _pendingRedownload = MutableStateFlow<PendingRedownloadPrompt?>(null)
     val pendingRedownload: StateFlow<PendingRedownloadPrompt?> = _pendingRedownload.asStateFlow()
@@ -502,6 +503,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun initializeDebugSeeds(isDebugBuild: Boolean) {
         if (!isDebugBuild || hasAppliedDebugSeeds) return
         hasAppliedDebugSeeds = true
+        debugSeedsEnabled = true
+        localExplorer.enableDebugSeeds()
         viewModelScope.launch {
             settingsStore.ensureDebugReposSeeded()
         }
@@ -797,13 +800,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun fallbackAppDetailsIntent() = installManager.fallbackAppDetailsIntent()
 
-    suspend fun listPackages(scope: PackageScope): List<ManagedPackageInfo> =
-        packageController.listPackages(scope)
+    suspend fun listPackages(scope: PackageScope): List<ManagedPackageInfo> {
+        val real = packageController.listPackages(scope)
+        if (!debugSeedsEnabled) return real
+        val existingIds = real.mapTo(mutableSetOf()) { it.packageId.lowercase() }
+        val seeded = DebugSeedData.installedPackages(scope)
+            .filterNot { it.packageId.lowercase() in existingIds }
+        return (real + seeded).sortedBy { it.displayName.lowercase() }
+    }
 
     fun executePackageAction(
         action: PackageAction,
         onComplete: ((PackageActionResult) -> Unit)? = null
     ) {
+        if (debugSeedsEnabled && DebugSeedData.isDebugPackageId(action.packageId)) {
+            val msg = "Sample app (debug seed)"
+            showToast(msg)
+            onComplete?.invoke(PackageActionResult.Success(msg))
+            return
+        }
         viewModelScope.launch {
             val result = packageController.execute(action)
             when (result) {
