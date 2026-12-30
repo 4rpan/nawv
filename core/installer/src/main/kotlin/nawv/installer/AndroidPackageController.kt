@@ -42,7 +42,6 @@ class AndroidPackageController(
 
             allInstalled.mapNotNull { pkgInfo ->
                 val pkg = pkgInfo.packageName ?: return@mapNotNull null
-                if (pkg == myPkg) return@mapNotNull null
                 val appInfo = pkgInfo.applicationInfo ?: return@mapNotNull null
                 val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
                 val isUpdatedSystem = (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
@@ -55,7 +54,7 @@ class AndroidPackageController(
                     }
                 }.getOrNull()
 
-                val isManaged = installerId == myPkg || pkg.lowercase() in managedIds
+                val isManaged = pkg == myPkg || installerId == myPkg || pkg.lowercase() in managedIds
 
                 val belongs = when (scope) {
                     PackageScope.MANAGED -> isManaged

@@ -29,9 +29,9 @@ import org.robolectric.annotation.Config
 class SelfUpdateAndSecretStoreTest {
 
     @Test
-    fun `same signature signed self apk triggers direct in-place update without reinstall flow`() {
+    fun `signed nawv update uses standard in-place update flow without resigning`() {
         val state = ByoApkUiState(
-            apkFilePath = "/cache/nawv-2.0.apk",
+            apkFilePath = "/cache/nawv-arm64-v8a.apk",
             isOriginallySigned = true,
             isAlreadyInstalled = true,
             installedVersionName = "1.0",
@@ -42,44 +42,12 @@ class SelfUpdateAndSecretStoreTest {
             editedApplicationId = "eas.nawv.installer",
             editedVersionName = "2.0",
             editedVersionCode = "2",
-            resignLocally = false,
-            isSelfPackage = true,
-            apkCertSha256 = "AA:BB:CC:DD",
-            installedAppCertSha256 = "AA:BB:CC:DD",
-            localKeystoreSha256 = "11:22:33:44",
-            isSelfSignatureMismatch = false
+            resignLocally = false
         )
 
-        assertTrue(state.isSameSelfSignature)
+        assertTrue(state.isAlreadyInstalled)
         assertTrue(state.isUpdateAvailable)
-        assertFalse(state.needsSelfReinstallFlow)
         assertFalse(state.shouldResign)
-    }
-
-    @Test
-    fun `mismatched signature self apk triggers calm replace flow`() {
-        val state = ByoApkUiState(
-            apkFilePath = "/cache/nawv-2.0.apk",
-            isOriginallySigned = true,
-            isAlreadyInstalled = true,
-            installedVersionName = "1.0",
-            installedVersionCode = 1L,
-            originalPackageName = "eas.nawv.installer",
-            originalVersionName = "2.0",
-            originalVersionCode = "2".toLong(),
-            editedApplicationId = "eas.nawv.installer",
-            editedVersionName = "2.0",
-            editedVersionCode = "2",
-            resignLocally = false,
-            isSelfPackage = true,
-            apkCertSha256 = "AA:BB:CC:DD",
-            installedAppCertSha256 = "EE:FF:00:11",
-            localKeystoreSha256 = "11:22:33:44",
-            isSelfSignatureMismatch = true
-        )
-
-        assertFalse(state.isSameSelfSignature)
-        assertTrue(state.needsSelfReinstallFlow)
     }
 
     @Test

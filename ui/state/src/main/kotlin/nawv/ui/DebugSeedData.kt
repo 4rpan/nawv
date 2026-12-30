@@ -33,8 +33,8 @@ object DebugSeedData {
         return listOf(
             LocalArchiveEntry(
                 id = "debug:apk:nawv-1.4.0",
-                rawFileName = "nawv-v1.4.0-arm64-v8a.apk",
-                displayName = "nawv-v1.4.0-arm64-v8a",
+                rawFileName = "nawv-arm64-v8a.apk",
+                displayName = "nawv-arm64-v8a",
                 type = LocalEntryType.APK,
                 sizeBytes = 14_820_000L,
                 lastModifiedMillis = nowMillis - 2 * hour,
@@ -162,6 +162,16 @@ object DebugSeedData {
 
     fun installedPackages(scope: PackageScope): List<ManagedPackageInfo> = when (scope) {
         PackageScope.MANAGED -> listOf(
+            ManagedPackageInfo(
+                packageId = "eas.nawv.installer",
+                displayName = "nawv",
+                versionName = "1.3.2",
+                versionCode = 132L,
+                scope = PackageScope.MANAGED,
+                isManaged = true,
+                isEnabled = true,
+                isLaunchable = true
+            ),
             ManagedPackageInfo(
                 packageId = "org.localsend.localsend_app",
                 displayName = "LocalSend",

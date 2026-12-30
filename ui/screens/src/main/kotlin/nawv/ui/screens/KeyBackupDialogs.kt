@@ -16,7 +16,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material3.AlertDialog
@@ -276,88 +275,6 @@ fun DetectedKeyBackupCard(
                     tint = gh.inkMuted,
                     modifier = Modifier.size(18.dp)
                 )
-            }
-        }
-    }
-}
-
-@Composable
-fun SelfReplaceInfoCard(
-    hasBackup: Boolean,
-    isExporting: Boolean,
-    exportedApkPath: String?,
-    onBackupKey: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val gh = LocalGitHubColors.current
-    val exported = !exportedApkPath.isNullOrBlank()
-
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = gh.surfaceSubtle,
-        border = BorderStroke(0.75.dp, gh.border),
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("self_reinstall_assistant_card")
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = if (exported) {
-                    "Saved to $exportedApkPath. Remove the current build, then tap the saved APK to finish."
-                } else {
-                    "This release uses a different signing certificate than your current install, so Android needs a clean replace."
-                },
-                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-                color = gh.inkSecondary
-            )
-
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = gh.surfaceCard,
-                border = BorderStroke(0.75.dp, gh.border),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = if (hasBackup) Icons.Filled.Check else Icons.Filled.Key,
-                        contentDescription = null,
-                        tint = if (hasBackup) gh.successFg else gh.inkMuted,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = if (hasBackup) {
-                            "Signing key backup saved"
-                        } else {
-                            "Optional: keep current signing key"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (hasBackup) gh.successFg else gh.inkSecondary,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    TextButton(
-                        enabled = !isExporting,
-                        onClick = onBackupKey,
-                        modifier = Modifier.testTag("self_reinstall_step_backup_button")
-                    ) {
-                        Text(
-                            text = if (hasBackup) "Saved" else "Export",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (hasBackup) gh.successFg else gh.accentBright
-                        )
-                    }
-                }
             }
         }
     }

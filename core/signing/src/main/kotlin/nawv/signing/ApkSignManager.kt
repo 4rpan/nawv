@@ -501,41 +501,6 @@ class ApkSignManager(private val context: Context) {
         return false
     }
 
-    fun getInstalledAppCertSha256(packageName: String): String? {
-        if (packageName.isBlank()) return null
-        val pm = context.packageManager
-        return runCatching {
-            val rawCertBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getPackageInfo(
-                        packageName,
-                        PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-                }
-                val signingInfo = info.signingInfo
-                val sigs = if (signingInfo?.hasMultipleSigners() == true) {
-                    signingInfo.apkContentsSigners
-                } else {
-                    signingInfo?.signingCertificateHistory
-                }
-                sigs?.firstOrNull()?.toByteArray()
-            } else {
-                @Suppress("DEPRECATION")
-                pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
-                    .signatures
-                    ?.firstOrNull()
-                    ?.toByteArray()
-            }
-            rawCertBytes?.let { bytes ->
-                MessageDigest.getInstance("SHA-256").digest(bytes)
-                    .joinToString(":") { b -> "%02X".format(b) }
-            }
-        }.getOrNull()
-    }
-
     private data class KeyMaterial(
         val privateKey: PrivateKey,
         val cert: X509Certificate,

@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -21,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,9 +48,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import nawv.data.local.DownloadedFileRecord
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.ReleaseAssetCompatibility
@@ -68,7 +73,9 @@ internal fun SavedGitHubReposSection(
     gitHubState: GitHubImportUiState,
     isDownloading: Boolean,
     exploreEntries: List<LocalArchiveEntry> = emptyList(),
+    downloadedFiles: List<DownloadedFileRecord> = emptyList(),
     onDownloadLatest: (SavedGitHubRepo) -> Unit,
+    onOpenDownloaded: (SavedGitHubRepo, LocalArchiveEntry?, String?) -> Unit = { repo, _, _ -> onDownloadLatest(repo) },
     onPickAssets: (SavedGitHubRepo) -> Unit,
     onCheckRepo: (SavedGitHubRepo) -> Unit,
     onCheckAll: () -> Unit,
@@ -124,17 +131,49 @@ internal fun SavedGitHubReposSection(
             val matchedApk = remember(repo, exploreEntries) {
                 findMatchingApkForRepo(repo, exploreEntries)
             }
+            val exactMatchedApk = remember(repo, matchedApk) {
+                if (matchedApk != null && repo.lastAssetName.isNotBlank()) {
+                    val nameMatches = matchedApk.rawFileName.equals(repo.lastAssetName, ignoreCase = true)
+                    val sizeMatches = repo.lastAssetSizeBytes <= 0L ||
+                        matchedApk.sizeBytes <= 0L ||
+                        matchedApk.sizeBytes == repo.lastAssetSizeBytes
+                    matchedApk.takeIf { nameMatches && sizeMatches }
+                } else {
+                    null
+                }
+            }
+            val hasDownloadedRecord = remember(repo, downloadedFiles) {
+                if (repo.lastAssetName.isBlank()) {
+                    false
+                } else {
+                    downloadedFiles.any { record ->
+                        val file = File(record.filePath)
+                        if (!file.exists() || !file.isFile || file.length() <= 0L) return@any false
+                        val nameMatches = record.fileName.equals(repo.lastAssetName, ignoreCase = true)
+                        val sizeMatches = repo.lastAssetSizeBytes <= 0L ||
+                            record.sizeBytes <= 0L ||
+                            record.sizeBytes == repo.lastAssetSizeBytes
+                        nameMatches && sizeMatches
+                    }
+                }
+            }
+            val isLatestDownloaded = repo.lastTagName.isNotBlank() && (
+                (repo.isUpToDate && !repo.hasUpdateAvailable) ||
+                    exactMatchedApk != null ||
+                    hasDownloadedRecord
+                )
             TrackedRepoCard(
                 repo = repo,
                 matchedApk = matchedApk,
+                isLatestDownloaded = isLatestDownloaded,
                 isFetching = isThisFetching,
                 isChecking = isThisChecking,
                 isAnyBusy = isBusy,
-                onPrimaryAction = {
-                    if (repo.lastTagName.isBlank()) {
-                        onCheckRepo(repo)
-                    } else {
-                        onDownloadLatest(repo)
+                onPrimaryAction = { knownPkg ->
+                    when {
+                        repo.lastTagName.isBlank() -> onCheckRepo(repo)
+                        isLatestDownloaded -> onOpenDownloaded(repo, exactMatchedApk ?: matchedApk, knownPkg)
+                        else -> onDownloadLatest(repo)
                     }
                 },
                 onCheck = { onCheckRepo(repo) },
@@ -145,14 +184,16 @@ internal fun SavedGitHubReposSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TrackedRepoCard(
     repo: SavedGitHubRepo,
     matchedApk: LocalArchiveEntry?,
+    isLatestDownloaded: Boolean,
     isFetching: Boolean,
     isChecking: Boolean,
     isAnyBusy: Boolean,
-    onPrimaryAction: () -> Unit,
+    onPrimaryAction: (knownPackageName: String?) -> Unit,
     onCheck: () -> Unit,
     onPickFiles: () -> Unit,
     onRemove: () -> Unit
@@ -195,7 +236,8 @@ private fun TrackedRepoCard(
     val abiLabel = remember(repo.lastAssetMatchKind, repo.lastAssetAbi) {
         when (repo.lastAssetMatchKind) {
             ReleaseAssetCompatibility.SPLIT_ABI -> repo.lastAssetAbi
-            ReleaseAssetCompatibility.UNIVERSAL -> if (repo.lastAssetAbi.isNotBlank()) "Universal" else ""
+            ReleaseAssetCompatibility.UNIVERSAL ->
+                if (repo.lastAssetAbi.equals("universal", ignoreCase = true)) "Universal" else ""
             else -> ""
         }
     }
@@ -219,76 +261,6 @@ private fun TrackedRepoCard(
         }
     }
 
-    val primaryMetaText = remember(
-        repo.downloadedTagName,
-        repo.lastTagName,
-        hasUpdate,
-        timeLabel,
-        gh
-    ) {
-        buildAnnotatedString {
-            val parts = mutableListOf<Pair<String, Color>>()
-            if (hasUpdate) {
-                parts.add("${repo.downloadedTagName} → ${repo.lastTagName}" to gh.accentBright)
-            } else if (repo.lastTagName.isNotBlank()) {
-                parts.add(repo.lastTagName to gh.inkPrimary)
-            }
-            if (timeLabel.isNotBlank()) {
-                parts.add(timeLabel to gh.inkMuted)
-            }
-            if (parts.isEmpty()) {
-                withStyle(SpanStyle(color = gh.inkMuted)) {
-                    append("No release info yet")
-                }
-            } else {
-                parts.forEachIndexed { index, (label, color) ->
-                    if (index > 0) {
-                        withStyle(SpanStyle(color = gh.inkMuted.copy(alpha = 0.6f))) {
-                            append(" · ")
-                        }
-                    }
-                    withStyle(SpanStyle(color = color)) {
-                        append(label)
-                    }
-                }
-            }
-        }
-    }
-
-    val secondaryMetaText = remember(
-        abiLabel,
-        repo.lastAssetMatchKind,
-        sizeLabel,
-        assetKind,
-        gh
-    ) {
-        buildAnnotatedString {
-            val parts = mutableListOf<Pair<String, Color>>()
-            if (abiLabel.isNotBlank()) {
-                val abiColor = if (repo.lastAssetMatchKind == ReleaseAssetCompatibility.SPLIT_ABI) {
-                    gh.successFg
-                } else {
-                    gh.inkSecondary
-                }
-                parts.add(abiLabel to abiColor)
-            }
-            if (sizeLabel.isNotBlank()) {
-                val combined = if (assetKind.isNotBlank()) "$sizeLabel $assetKind" else sizeLabel
-                parts.add(combined to gh.inkSecondary)
-            }
-            parts.forEachIndexed { index, (label, color) ->
-                if (index > 0) {
-                    withStyle(SpanStyle(color = gh.inkMuted.copy(alpha = 0.6f))) {
-                        append(" · ")
-                    }
-                }
-                withStyle(SpanStyle(color = color)) {
-                    append(label)
-                }
-            }
-        }
-    }
-
     val cardBorderColor = when {
         isAssetUnsupported -> gh.warning.copy(alpha = 0.48f)
         hasUpdate -> gh.accent.copy(alpha = 0.55f)
@@ -297,6 +269,7 @@ private fun TrackedRepoCard(
 
     val primaryLabel = when {
         isFetching -> "Fetching…"
+        isLatestDownloaded -> "Open"
         hasUpdate -> "Update"
         hasReleaseInfo -> "Download"
         else -> "Check"
@@ -311,7 +284,9 @@ private fun TrackedRepoCard(
                 "No compatible ABI or universal build found. Tap Files to pick manually."
             }
         }
-        repo.lastAssetMatchKind == ReleaseAssetCompatibility.UNIVERSAL && repo.lastAssetHint.isNotBlank() ->
+        (repo.lastAssetMatchKind == ReleaseAssetCompatibility.UNIVERSAL ||
+            repo.lastAssetMatchKind == ReleaseAssetCompatibility.UNTAGGED) &&
+            repo.lastAssetHint.isNotBlank() ->
             repo.lastAssetHint
         else -> ""
     }
@@ -372,26 +347,100 @@ private fun TrackedRepoCard(
                         )
                     }
 
-                    Text(
-                        text = primaryMetaText,
-                        style = MonoDetailStyle.copy(
-                            fontSize = 11.5.sp,
-                            fontWeight = if (hasUpdate) FontWeight.Medium else FontWeight.Normal
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (hasUpdate) {
+                            RepoMetaChip(
+                                text = "${repo.downloadedTagName} → ${repo.lastTagName}",
+                                textColor = gh.accentBright,
+                                containerColor = gh.accentTint,
+                                borderColor = gh.accent.copy(alpha = 0.35f),
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                        } else if (repo.lastTagName.isNotBlank()) {
+                            RepoMetaChip(
+                                text = repo.lastTagName,
+                                textColor = gh.inkPrimary,
+                                containerColor = gh.surfaceSubtle,
+                                borderColor = gh.border,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                        }
+                        if (timeLabel.isNotBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Schedule,
+                                    contentDescription = null,
+                                    tint = gh.inkMuted,
+                                    modifier = Modifier.size(11.5.dp)
+                                )
+                                Text(
+                                    text = timeLabel,
+                                    style = MonoDetailStyle.copy(fontSize = 11.sp),
+                                    color = gh.inkMuted,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                        if (!hasUpdate && repo.lastTagName.isBlank() && timeLabel.isBlank()) {
+                            Text(
+                                text = "No release info yet",
+                                style = MonoDetailStyle.copy(fontSize = 11.sp),
+                                color = gh.inkMuted,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                        }
+                    }
 
-                    if (secondaryMetaText.text.isNotEmpty()) {
-                        Text(
-                            text = secondaryMetaText,
-                            style = MonoDetailStyle.copy(
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    if (abiLabel.isNotBlank() || sizeLabel.isNotBlank() || assetKind.isNotBlank()) {
+                        FlowRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (abiLabel.isNotBlank()) {
+                                val isSplit = repo.lastAssetMatchKind == ReleaseAssetCompatibility.SPLIT_ABI
+                                RepoMetaChip(
+                                    text = abiLabel,
+                                    textColor = if (isSplit) gh.successFg else gh.accentBright,
+                                    containerColor = if (isSplit) gh.successTint else gh.accentTint,
+                                    borderColor = (if (isSplit) gh.successFg else gh.accent).copy(alpha = 0.35f),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            if (sizeLabel.isNotBlank()) {
+                                RepoMetaChip(
+                                    text = sizeLabel,
+                                    textColor = gh.inkSecondary,
+                                    containerColor = gh.surfaceSubtle,
+                                    borderColor = gh.border,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            if (assetKind.isNotBlank()) {
+                                RepoMetaChip(
+                                    text = assetKind,
+                                    textColor = gh.inkMuted,
+                                    containerColor = Color.Transparent,
+                                    borderColor = gh.borderMuted,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -466,7 +515,7 @@ private fun TrackedRepoCard(
                         },
                         fontWeight = FontWeight.SemiBold,
                         horizontalPadding = 12.dp,
-                        onClick = onPrimaryAction,
+                        onClick = { onPrimaryAction(knownPackageName) },
                         testTag = "github_download_latest_${repo.owner}_${repo.repo}"
                     )
                     if (hasReleaseInfo) {
@@ -558,6 +607,36 @@ private fun StatusIndicator(
             color = textColor,
             maxLines = 1,
             softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun RepoMetaChip(
+    text: String,
+    textColor: Color,
+    containerColor: Color,
+    borderColor: Color,
+    fontWeight: FontWeight,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
+        border = BorderStroke(0.65.dp, borderColor)
+    ) {
+        Text(
+            text = text,
+            style = MonoDetailStyle.copy(
+                fontSize = 10.5.sp,
+                fontWeight = fontWeight,
+                lineHeight = 13.sp
+            ),
+            color = textColor,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
 }

@@ -32,14 +32,11 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -52,13 +49,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,8 +80,6 @@ import nawv.ui.theme.MonoDetailStyle
 fun BringYourOwnApkDrawer(
     state: ByoApkUiState,
     keystoreSha256: String,
-    hasKeyBackup: Boolean,
-    hasStorageAccess: Boolean,
     onPickApk: (android.net.Uri) -> Unit,
     onPickCustomIcon: (android.net.Uri) -> Unit,
     onClearCustomIcon: () -> Unit,
@@ -100,16 +91,10 @@ fun BringYourOwnApkDrawer(
     onClearApk: () -> Unit,
     onInstall: () -> Unit,
     onOpenInstalled: () -> Unit = {},
-    onBackupKey: () -> Unit = {},
-    onExportSelfApkToShared: (launchUninstallAfter: Boolean) -> Unit = {},
-    onExportSelfApkToUri: (android.net.Uri, String, Boolean) -> Unit = { _, _, _ -> },
-    onUninstallSelf: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val gh = LocalGitHubColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var showAdvancedSelfOptions by remember(state.apkFilePath, state.isSelfPackage) { mutableStateOf(false) }
-    var pendingSafUninstallAfter by remember { mutableStateOf(false) }
 
     val apkPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -121,22 +106,6 @@ fun BringYourOwnApkDrawer(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) onPickCustomIcon(uri)
-    }
-
-    val suggestedSelfExportName = remember(state.editedVersionName, state.originalVersionName) {
-        val v = state.editedVersionName.ifBlank { state.originalVersionName }
-            .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
-        "nawv-$v.apk"
-    }
-
-    val selfApkExportPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
-    ) { uri ->
-        val shouldUninstall = pendingSafUninstallAfter
-        pendingSafUninstallAfter = false
-        if (uri != null) {
-            onExportSelfApkToUri(uri, suggestedSelfExportName, shouldUninstall)
-        }
     }
 
     val iconBytes = state.customIconPngBytes ?: state.originalIconPngBytes
@@ -163,8 +132,6 @@ fun BringYourOwnApkDrawer(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            val isSimpleSelfUpdate = state.hasApk && state.isSelfPackage && !showAdvancedSelfOptions
-
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -178,9 +145,6 @@ fun BringYourOwnApkDrawer(
                     ) {
                         Text(
                             text = when {
-                                isSimpleSelfUpdate && state.needsSelfReinstallFlow -> "Replace nawv"
-                                isSimpleSelfUpdate && state.isUpdateAvailable -> "Update nawv"
-                                isSimpleSelfUpdate -> "nawv"
                                 state.hasApk && state.isOriginallySigned && !state.shouldResign -> "Signed APK"
                                 else -> "Sign & Install"
                             },
@@ -190,14 +154,7 @@ fun BringYourOwnApkDrawer(
                             ),
                             color = gh.inkPrimary
                         )
-                        if (isSimpleSelfUpdate && state.isSameSelfSignature) {
-                            GitHubPillBadge(
-                                text = "Verified",
-                                textColor = gh.successFg,
-                                containerColor = gh.successTint,
-                                borderColor = gh.successFg.copy(alpha = 0.4f)
-                            )
-                        } else if (state.hasEdits) {
+                        if (state.hasEdits) {
                             GitHubPillBadge(
                                 text = "Modified",
                                 textColor = gh.warning,
@@ -214,10 +171,6 @@ fun BringYourOwnApkDrawer(
                     }
                     Text(
                         text = when {
-                            isSimpleSelfUpdate && state.isUpdateAvailable ->
-                                "v${state.installedVersionName} → v${state.editedVersionName} · Ready to install"
-                            isSimpleSelfUpdate ->
-                                "v${state.installedVersionName} · Up to date"
                             state.hasApk && state.isAlreadyInstalled && !state.isUpdateAvailable ->
                                 "Installed v${state.installedVersionName} · Ready to open"
                             state.hasApk && state.isUpdateAvailable ->
@@ -232,7 +185,7 @@ fun BringYourOwnApkDrawer(
                 }
                 IconButton(
                     onClick = onDismiss,
-                    enabled = !state.isInstalling && !state.isExportingReinstallApk,
+                    enabled = !state.isInstalling,
                     modifier = Modifier.testTag("byo_drawer_close_button")
                 ) {
                     Icon(
@@ -243,116 +196,6 @@ fun BringYourOwnApkDrawer(
                 }
             }
 
-            if (isSimpleSelfUpdate) {
-                GitHubCard(cornerRadius = 16.dp) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = gh.surfaceSubtle,
-                            border = BorderStroke(0.75.dp, gh.border),
-                            modifier = Modifier.size(56.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                if (previewBitmap != null) {
-                                    Image(
-                                        bitmap = previewBitmap,
-                                        contentDescription = "nawv icon",
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Filled.Android,
-                                        contentDescription = "nawv icon",
-                                        tint = gh.accentBright,
-                                        modifier = Modifier.size(28.dp)
-                                    )
-                                }
-                            }
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Text(
-                                text = state.originalAppName.ifBlank { "nawv" },
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = gh.inkPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "v${state.editedVersionName.ifBlank { state.originalVersionName }} (${state.editedVersionCode.ifBlank { state.originalVersionCode.toString() }}) · ${formatBytes(state.apkSizeBytes)}",
-                                style = MonoDetailStyle.copy(fontSize = 11.5.sp),
-                                color = gh.inkSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.VerifiedUser,
-                                    contentDescription = null,
-                                    tint = if (state.isSameSelfSignature) gh.successFg else gh.inkMuted,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                                Text(
-                                    text = when {
-                                        state.isSameSelfSignature -> "Signature matches · updates in place"
-                                        state.needsSelfReinstallFlow -> "Clean replace"
-                                        else -> "Unsigned build · will sign locally"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (state.isSameSelfSignature) gh.successFg else gh.inkMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                    if (state.isSameSelfSignature) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        HorizontalDivider(thickness = 0.5.dp, color = gh.border)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "Your signing key, settings, and saved repos stay intact.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = gh.inkSecondary
-                        )
-                    }
-                }
-
-                if (!state.isInstalling && !state.isExportingReinstallApk) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(
-                            onClick = { showAdvancedSelfOptions = true },
-                            modifier = Modifier.testTag("byo_self_advanced_toggle")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Tune,
-                                contentDescription = null,
-                                tint = gh.inkMuted,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Advanced options",
-                                fontSize = 12.sp,
-                                color = gh.inkMuted
-                            )
-                        }
-                    }
-                }
-            } else {
             ByoSectionLabel("APK Source")
 
             // Pick APK Card
@@ -679,8 +522,6 @@ fun BringYourOwnApkDrawer(
                 }
             }
 
-            }
-
             // Status / Error banners
             AnimatedVisibility(visible = !state.statusMessage.isNullOrBlank()) {
                 Row(
@@ -748,8 +589,6 @@ fun BringYourOwnApkDrawer(
                 state.isInstalling && state.hasEdits -> "Patching & Signing…"
                 state.isInstalling && state.shouldResign -> "Signing & Installing…"
                 state.isInstalling -> "Installing…"
-                isSimpleSelfUpdate && state.isUpdateAvailable -> "Update nawv"
-                isSimpleSelfUpdate -> "Reinstall"
                 state.hasEdits -> "Patch, Sign & Install"
                 state.isUpdateAvailable && state.shouldResign -> "Sign & Update"
                 state.isUpdateAvailable -> "Update"
@@ -764,78 +603,7 @@ fun BringYourOwnApkDrawer(
                 Icons.Filled.InstallMobile
             }
 
-            if (isSimpleSelfUpdate && state.needsSelfReinstallFlow) {
-                val exported = !state.exportedReinstallApkPath.isNullOrBlank()
-                if (exported) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        GitHubSecondaryButton(
-                            text = if (state.isExportingReinstallApk) "Saving…" else "Save again",
-                            enabled = !state.isExportingReinstallApk,
-                            onClick = {
-                                if (hasStorageAccess) {
-                                    onExportSelfApkToShared(false)
-                                } else {
-                                    pendingSafUninstallAfter = false
-                                    selfApkExportPicker.launch(suggestedSelfExportName)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            testTag = "self_reinstall_step_export_button"
-                        )
-                        GitHubPrimaryButton(
-                            text = "Uninstall",
-                            icon = Icons.Filled.DeleteOutline,
-                            enabled = !state.isExportingReinstallApk,
-                            containerColor = gh.danger,
-                            onClick = onUninstallSelf,
-                            modifier = Modifier.fillMaxWidth(),
-                            testTag = "self_reinstall_step_uninstall_button"
-                        )
-                    }
-                } else {
-                    GitHubPrimaryButton(
-                        text = if (state.isExportingReinstallApk) "Saving APK…" else "Save APK & Uninstall",
-                        icon = Icons.Filled.SystemUpdate,
-                        enabled = !state.isExportingReinstallApk && !state.isInspecting,
-                        containerColor = gh.accent,
-                        onClick = {
-                            if (hasStorageAccess) {
-                                onExportSelfApkToShared(true)
-                            } else {
-                                pendingSafUninstallAfter = true
-                                selfApkExportPicker.launch(suggestedSelfExportName)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        testTag = "self_reinstall_step_export_button"
-                    )
-                }
-            } else if (isSimpleSelfUpdate && !state.isUpdateAvailable) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    GitHubSecondaryButton(
-                        text = installActionLabel,
-                        icon = installActionIcon,
-                        enabled = installActionEnabled,
-                        onClick = onInstall,
-                        modifier = Modifier.fillMaxWidth(),
-                        testTag = "byo_install_button"
-                    )
-                    GitHubPrimaryButton(
-                        text = "Done",
-                        enabled = !state.isInstalling && !state.isInspecting,
-                        containerColor = gh.success,
-                        onClick = onDismiss,
-                        modifier = Modifier.fillMaxWidth(),
-                        testTag = "byo_done_button"
-                    )
-                }
-            } else if (canOpenInstalled && !state.isUpdateAvailable) {
+            if (canOpenInstalled && !state.isUpdateAvailable) {
                 // Already installed (same or newer version): full-width stacked actions
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -859,7 +627,7 @@ fun BringYourOwnApkDrawer(
                         testTag = "byo_open_button"
                     )
                 }
-            } else if (canOpenInstalled && state.isUpdateAvailable && !isSimpleSelfUpdate) {
+            } else if (canOpenInstalled && state.isUpdateAvailable) {
                 // Installed with older version: full-width stacked actions
                 Column(
                     modifier = Modifier.fillMaxWidth(),

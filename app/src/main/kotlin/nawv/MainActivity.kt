@@ -277,8 +277,6 @@ private fun NawvApp(
             BringYourOwnApkDrawer(
                 state = byoApkState,
                 keystoreSha256 = uiState.keystoreInfo?.sha256Fingerprint.orEmpty(),
-                hasKeyBackup = keyBackupState.hasBackup,
-                hasStorageAccess = explorerState.hasStorageAccess,
                 onPickApk = { uri -> viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = false) },
                 onPickCustomIcon = viewModel.byoApk::loadCustomIconFromUri,
                 onClearCustomIcon = viewModel.byoApk::clearCustomIcon,
@@ -290,15 +288,6 @@ private fun NawvApp(
                 onClearApk = viewModel.byoApk::clearSelection,
                 onInstall = viewModel.byoApk::patchSignAndInstall,
                 onOpenInstalled = viewModel.byoApk::openInstalledApp,
-                onBackupKey = viewModel.keyBackup::openCreateBackupDialog,
-                onExportSelfApkToShared = { launchUninstallAfter ->
-                    viewModel.byoApk.exportSignedSelfApkToSharedStorage(
-                        targetDir = viewModel.localExplorer.nawvDownloadDir,
-                        launchUninstallAfter = launchUninstallAfter
-                    )
-                },
-                onExportSelfApkToUri = viewModel.byoApk::exportSignedSelfApkToUri,
-                onUninstallSelf = viewModel.byoApk::launchSelfUninstall,
                 onDismiss = viewModel.byoApk::dismissDrawer
             )
         }
@@ -541,6 +530,7 @@ private fun NawvApp(
                                                         savedGitHubRepos = settings.savedGitHubRepos,
                                                         gitHubImportState = gitHubImportState,
                                                         exploreEntries = explorerState.entries,
+                                                        downloadedFiles = settings.downloadedFiles,
                                                         pendingRedownload = pendingRedownload,
                                                         onConfirmRedownload = viewModel::confirmPendingRedownload,
                                                         onOpenExistingDownload = viewModel::openExistingPendingDownload,
@@ -566,6 +556,7 @@ private fun NawvApp(
                                                         onDownloadLatestGitHubRepo = { repo ->
                                                             viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = false)
                                                         },
+                                                        onOpenDownloadedGitHubRepo = viewModel::openDownloadedGitHubRepo,
                                                         onPickGitHubAssets = { repo ->
                                                             viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = true)
                                                         },

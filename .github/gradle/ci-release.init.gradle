@@ -25,6 +25,11 @@ allprojects { proj ->
     def ksAlias = proj.findProperty("ciKeyAlias")?.toString()?.trim()
     def ksKeyPass = proj.findProperty("ciKeyPassword")?.toString()
 
+    def abiSplitsProp = proj.findProperty("ciAbiSplits")
+    boolean enableAbiSplits = (abiSplitsProp != null && abiSplitsProp.toString().toBoolean())
+    def includeUniversalProp = proj.findProperty("ciIncludeUniversal")
+    boolean includeUniversal = (includeUniversalProp == null || includeUniversalProp.toString().toBoolean())
+
     if (isUnsigned) {
       androidComponents.finalizeDsl { ext ->
         def releaseType = ext.buildTypes.findByName("release")
@@ -54,6 +59,21 @@ allprojects { proj ->
         if (releaseType != null && releaseSigning != null) {
           releaseType.signingConfig = releaseSigning
         }
+      }
+    }
+
+    if (enableAbiSplits) {
+      androidComponents.finalizeDsl { ext ->
+        ext.splits.abi {
+          enable = true
+          reset()
+          include("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+          universalApk = includeUniversal
+        }
+        proj.logger.lifecycle(
+          "CI init script: configured ABI splits for ${proj.path} " +
+          "(arm64-v8a, armeabi-v7a, x86_64, x86, universalApk=${includeUniversal})."
+        )
       }
     }
 

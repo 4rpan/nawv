@@ -56,14 +56,6 @@ data class ByoApkUiState(
     val editedVersionCode: String = "1",
     val customIconPngBytes: ByteArray? = null,
     val resignLocally: Boolean = true,
-    val isSelfPackage: Boolean = false,
-    val apkCertSha256: String? = null,
-    val installedAppCertSha256: String? = null,
-    val localKeystoreSha256: String? = null,
-    val isSelfSignatureMismatch: Boolean = false,
-    val isExportingReinstallApk: Boolean = false,
-    val exportedReinstallApkPath: String? = null,
-    val exportedReinstallApkName: String? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val errorReport: ErrorReport? = null,
@@ -76,17 +68,6 @@ data class ByoApkUiState(
         get() = isAlreadyInstalled && effectiveVersionCode > installedVersionCode
     val shouldResign: Boolean
         get() = hasEdits || resignLocally || !isOriginallySigned
-    val isSameSelfSignature: Boolean
-        get() = isSelfPackage && isOriginallySigned && !isSelfSignatureMismatch && !hasEdits
-    val needsSelfReinstallFlow: Boolean
-        get() {
-            if (!isSelfPackage) return false
-            if (isSelfSignatureMismatch) return true
-            val installed = installedAppCertSha256
-            val localKey = localKeystoreSha256
-            return shouldResign && installed != null && localKey != null &&
-                !installed.equals(localKey, ignoreCase = true)
-        }
     val hasEdits: Boolean
         get() = customIconPngBytes != null ||
             editedAppName.trim() != originalAppName.trim() ||
@@ -139,8 +120,6 @@ class ByoApkController(
     fun updateApplicationId(value: String) {
         val trimmed = value.trim()
         val installed = lookupInstalledInfo(trimmed)
-        val isSelf = trimmed.equals(application.packageName, ignoreCase = true)
-        val installedCert = if (isSelf) signManager.getInstalledAppCertSha256(application.packageName) else null
         _uiState.update {
             it.copy(
                 editedApplicationId = trimmed,
@@ -148,13 +127,6 @@ class ByoApkController(
                 installedVersionName = installed?.versionName.orEmpty(),
                 installedVersionCode = installed?.versionCode ?: 0L,
                 isLaunchable = installed?.isLaunchable ?: false,
-                isSelfPackage = isSelf,
-                installedAppCertSha256 = installedCert,
-                isSelfSignatureMismatch = isSelf && it.isOriginallySigned &&
-                    it.apkCertSha256 != null && installedCert != null &&
-                    !it.apkCertSha256.equals(installedCert, ignoreCase = true),
-                exportedReinstallApkPath = null,
-                exportedReinstallApkName = null,
                 errorMessage = null,
                 errorReport = null
             )
@@ -284,21 +256,6 @@ class ByoApkController(
                     val packageName = pkgInfo.packageName.orEmpty()
                     val versionName = pkgInfo.versionName.orEmpty().ifBlank { "1.0.0" }
                     val installedInfo = lookupInstalledInfo(packageName)
-                    val isSelfPackage = packageName.equals(application.packageName, ignoreCase = true)
-                    val apkCertSha256 = sigInfo.certSha256
-                    val installedCertSha256 = if (isSelfPackage) {
-                        signManager.getInstalledAppCertSha256(application.packageName)
-                    } else {
-                        null
-                    }
-                    val localKeySha256 = if (isSelfPackage) {
-                        runCatching { signManager.ensureKeystoreInfo().sha256Fingerprint }.getOrNull()
-                    } else {
-                        null
-                    }
-                    val selfSigMismatch = isSelfPackage && isSigned &&
-                        apkCertSha256 != null && installedCertSha256 != null &&
-                        !apkCertSha256.equals(installedCertSha256, ignoreCase = true)
 
                     ByoApkUiState(
                         isOpen = true,
@@ -326,11 +283,6 @@ class ByoApkController(
                         editedVersionCode = versionCode.coerceAtLeast(1L).toString(),
                         customIconPngBytes = null,
                         resignLocally = !isSigned,
-                        isSelfPackage = isSelfPackage,
-                        apkCertSha256 = apkCertSha256,
-                        installedAppCertSha256 = installedCertSha256,
-                        localKeystoreSha256 = localKeySha256,
-                        isSelfSignatureMismatch = selfSigMismatch,
                         statusMessage = null,
                         errorMessage = null
                     )
@@ -480,20 +432,14 @@ class ByoApkController(
                 onLocalCacheChanged()
 
                 _uiState.update {
-                    it.copy(
-                        statusMessage = if (state.isSelfPackage) "Launching nawv update…" else "Installing from Cache…"
-                    )
+                    it.copy(statusMessage = "Installing from Cache…")
                 }
                 val parsedOut = installManager.readApkMetadata(finalApkFile)
                 val targetPkg = parsedOut?.packageName?.ifBlank { state.editedApplicationId.trim() }
                     ?: state.editedApplicationId.trim()
                 installManager.installApk(finalApkFile, targetPkg)
                 val suffix = if (deletedSource) " · Unsigned source deleted" else ""
-                if (state.isSelfPackage && !needsResign) {
-                    "Updating nawv to v${state.editedVersionName.ifBlank { state.originalVersionName }}…"
-                } else {
-                    "$notePrefix$suffix"
-                }
+                "$notePrefix$suffix"
             }
 
             outcome.onSuccess { note ->
@@ -526,191 +472,7 @@ class ByoApkController(
         }
     }
 
-    /**
-     * Signs (if needed) and exports the loaded nawv APK to shared storage so it survives
-     * replacing the currently installed nawv app when signatures differ.
-     */
-    fun exportSignedSelfApkToSharedStorage(
-        targetDir: File,
-        displayFolderLabel: String = "Internal storage/Nawv/Download",
-        launchUninstallAfter: Boolean = false
-    ) {
-        val state = _uiState.value
-        if (state.isExportingReinstallApk || state.isInstalling || !state.hasApk) return
-        if (!ByoApkPatcher.isValidPackageId(state.editedApplicationId)) {
-            _uiState.update { it.copy(errorMessage = "Enter a valid Application ID.") }
-            return
-        }
 
-        scope.launch {
-            _uiState.update {
-                it.copy(
-                    isExportingReinstallApk = true,
-                    errorMessage = null,
-                    errorReport = null,
-                    statusMessage = "Saving APK…"
-                )
-            }
-            val result = runCatching {
-                val inputFile = File(state.apkFilePath)
-                if (!inputFile.exists()) throw IllegalStateException("Loaded APK file is missing.")
-                val versionLabel = state.editedVersionName.ifBlank { state.originalVersionName }
-                    .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
-                val safeFileName = sanitizeApkFileName("nawv-$versionLabel")
-                withContext(Dispatchers.IO) { targetDir.mkdirs() }
-                val outputFile = File(targetDir, safeFileName)
-                prepareSignedApkFile(state, inputFile, outputFile)
-                outputFile
-            }
-            result.onSuccess { savedFile ->
-                _uiState.update {
-                    it.copy(
-                        isExportingReinstallApk = false,
-                        exportedReinstallApkPath = "$displayFolderLabel/${savedFile.name}",
-                        exportedReinstallApkName = savedFile.name,
-                        statusMessage = "Saved to $displayFolderLabel/${savedFile.name}"
-                    )
-                }
-                onLocalCacheChanged()
-                if (launchUninstallAfter) {
-                    onShowToast("Saved ${savedFile.name} · uninstall to install it")
-                    launchSelfUninstall()
-                } else {
-                    onShowToast("Saved ${savedFile.name} to Nawv/Download")
-                }
-            }.onFailure { err ->
-                val report = ErrorReport.fromThrowable(
-                    throwable = err,
-                    stage = "export_apk",
-                    apkSizeBytes = state.apkSizeBytes.takeIf { it > 0L },
-                    fallbackMessage = "Failed to save APK.",
-                    appVersion = resolveAppVersion()
-                )
-                _uiState.update {
-                    it.copy(
-                        isExportingReinstallApk = false,
-                        statusMessage = null,
-                        errorMessage = report.message,
-                        errorReport = report
-                    )
-                }
-            }
-        }
-    }
-
-    fun exportSignedSelfApkToUri(
-        destinationUri: Uri,
-        displayName: String,
-        launchUninstallAfter: Boolean = false
-    ) {
-        val state = _uiState.value
-        if (state.isExportingReinstallApk || state.isInstalling || !state.hasApk) return
-        scope.launch {
-            _uiState.update {
-                it.copy(
-                    isExportingReinstallApk = true,
-                    errorMessage = null,
-                    errorReport = null,
-                    statusMessage = "Saving APK…"
-                )
-            }
-            val result = runCatching {
-                val inputFile = File(state.apkFilePath)
-                if (!inputFile.exists()) throw IllegalStateException("Loaded APK file is missing.")
-                val stagedOut = File(workDir, "reinstall_export.apk")
-                prepareSignedApkFile(state, inputFile, stagedOut)
-                withContext(Dispatchers.IO) {
-                    application.contentResolver.openOutputStream(destinationUri, "w")?.use { out ->
-                        stagedOut.inputStream().use { inp -> inp.copyTo(out, bufferSize = 64 * 1024) }
-                    } ?: throw IllegalStateException("Could not write to selected location.")
-                    runCatching { stagedOut.delete() }
-                }
-                displayName
-            }
-            result.onSuccess { savedName ->
-                _uiState.update {
-                    it.copy(
-                        isExportingReinstallApk = false,
-                        exportedReinstallApkPath = savedName,
-                        exportedReinstallApkName = savedName,
-                        statusMessage = "Saved $savedName"
-                    )
-                }
-                if (launchUninstallAfter) {
-                    onShowToast("Saved $savedName · uninstall to install it")
-                    launchSelfUninstall()
-                } else {
-                    onShowToast("Saved $savedName")
-                }
-            }.onFailure { err ->
-                val report = ErrorReport.fromThrowable(
-                    throwable = err,
-                    stage = "export_apk",
-                    apkSizeBytes = state.apkSizeBytes.takeIf { it > 0L },
-                    fallbackMessage = "Failed to save APK.",
-                    appVersion = resolveAppVersion()
-                )
-                _uiState.update {
-                    it.copy(
-                        isExportingReinstallApk = false,
-                        statusMessage = null,
-                        errorMessage = report.message,
-                        errorReport = report
-                    )
-                }
-            }
-        }
-    }
-
-    private suspend fun prepareSignedApkFile(
-        state: ByoApkUiState,
-        inputFile: File,
-        outputFile: File
-    ): File {
-        val needsResign = state.shouldResign
-        return if (!needsResign) {
-            withContext(Dispatchers.IO) {
-                inputFile.copyTo(outputFile, overwrite = true)
-            }
-            outputFile
-        } else {
-            val versionCode = state.editedVersionCode.toLongOrNull()?.coerceAtLeast(1L)
-                ?: state.originalVersionCode
-            val report = ByoApkPatcher.patchAndSign(
-                signManager = signManager,
-                inputApk = inputFile,
-                outputSignedApk = outputFile,
-                config = ByoApkPatchConfig(
-                    appName = state.editedAppName.ifBlank { state.originalAppName },
-                    applicationId = state.editedApplicationId.trim(),
-                    versionName = state.editedVersionName.ifBlank { state.originalVersionName },
-                    versionCode = versionCode,
-                    originalPackageName = state.originalPackageName,
-                    originalAppName = state.originalAppName,
-                    originalVersionName = state.originalVersionName,
-                    originalVersionCode = state.originalVersionCode,
-                    customIconPngBytes = state.customIconPngBytes,
-                    resignLocally = true
-                )
-            )
-            report.outputApk
-        }
-    }
-
-    fun launchSelfUninstall() {
-        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${application.packageName}")).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching {
-            application.startActivity(intent)
-        }.onFailure {
-            onShowToast("Uninstall nawv manually from Android Settings → Apps.")
-        }
-    }
-
-    fun updateLocalKeystoreFingerprint(sha256: String) {
-        _uiState.update { it.copy(localKeystoreSha256 = sha256) }
-    }
 
     private fun String.removeSuffixIgnoreCase(suffix: String): String =
         if (endsWith(suffix, ignoreCase = true)) dropLast(suffix.length) else this

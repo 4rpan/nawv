@@ -245,16 +245,71 @@ class NawvDeepLinkAndGitHubTest {
     @Test
     fun `detects abi tokens without false positives`() {
         val alarmAsset = GitHubReleaseAsset("alarm-clock-v2.0.apk", "https://github.com/o/r/a.apk", 100, "")
-        val x64Asset = GitHubReleaseAsset("app-x86_64.apk", "https://github.com/o/r/x.apk", 100, "")
+        val x8664Asset = GitHubReleaseAsset("app-x86_64.apk", "https://github.com/o/r/x.apk", 100, "")
+        val x64Asset = GitHubReleaseAsset("nawv-x64.apk", "https://github.com/o/r/x64.apk", 100, "")
         val x86Asset = GitHubReleaseAsset("app-x86.apk", "https://github.com/o/r/x86.apk", 100, "")
+        val armv8Asset = GitHubReleaseAsset("nawv-armv8a.apk", "https://github.com/o/r/v8.apk", 100, "")
+        val untaggedAsset = GitHubReleaseAsset("app-release.apk", "https://github.com/o/r/r.apk", 100, "")
+        val universalAsset = GitHubReleaseAsset("nawv-universal.apk", "https://github.com/o/r/u.apk", 100, "")
 
         assertTrue(GitHubReleaseClient.detectAssetAbis(alarmAsset.name).isEmpty())
+        assertEquals(setOf("x86_64"), GitHubReleaseClient.detectAssetAbis(x8664Asset.name))
         assertEquals(setOf("x86_64"), GitHubReleaseClient.detectAssetAbis(x64Asset.name))
         assertEquals(setOf("x86"), GitHubReleaseClient.detectAssetAbis(x86Asset.name))
+        assertEquals(setOf("arm64-v8a"), GitHubReleaseClient.detectAssetAbis(armv8Asset.name))
         assertEquals(
             AssetAbiCategory.INCOMPATIBLE_ABI,
-            GitHubReleaseClient.classifyAsset(x64Asset, listOf("x86")).category
+            GitHubReleaseClient.classifyAsset(x8664Asset, listOf("x86")).category
         )
+        assertEquals(
+            AssetAbiCategory.UNTAGGED,
+            GitHubReleaseClient.classifyAsset(untaggedAsset, listOf("arm64-v8a")).category
+        )
+        assertEquals(
+            AssetAbiCategory.UNIVERSAL_EXPLICIT,
+            GitHubReleaseClient.classifyAsset(universalAsset, listOf("arm64-v8a")).category
+        )
+    }
+
+    @Test
+    fun `does not assume untagged apk is universal`() {
+        val release = GitHubLatestRelease(
+            owner = "o",
+            repo = "r",
+            tagName = "v1.0.0",
+            releaseName = "v1.0.0",
+            publishedAt = "",
+            htmlUrl = "",
+            assets = listOf(
+                GitHubReleaseAsset("app-release.apk", "https://github.com/o/r/app-release.apk", 120, "application/vnd.android.package-archive")
+            )
+        )
+        val resolution = GitHubReleaseClient.resolvePreferredAsset(release, listOf("arm64-v8a"))
+        assertTrue(resolution.isSupported)
+        assertEquals(ReleaseAssetCompatibility.UNTAGGED, resolution.matchKind)
+        assertEquals("", resolution.matchedAbi)
+        assertFalse(resolution.usedUniversalFallback)
+        assertEquals("app-release.apk", resolution.preferredAsset?.name)
+    }
+
+    @Test
+    fun `resolves explicit universal apk as universal`() {
+        val release = GitHubLatestRelease(
+            owner = "4rpan",
+            repo = "nawv",
+            tagName = "v1.5.0",
+            releaseName = "v1.5.0",
+            publishedAt = "",
+            htmlUrl = "",
+            assets = listOf(
+                GitHubReleaseAsset("nawv-universal.apk", "https://github.com/4rpan/nawv/nawv-universal.apk", 250, "application/vnd.android.package-archive")
+            )
+        )
+        val resolution = GitHubReleaseClient.resolvePreferredAsset(release, listOf("arm64-v8a"))
+        assertTrue(resolution.isSupported)
+        assertEquals(ReleaseAssetCompatibility.UNIVERSAL, resolution.matchKind)
+        assertEquals("universal", resolution.matchedAbi)
+        assertEquals("nawv-universal.apk", resolution.preferredAsset?.name)
     }
 
     @Test

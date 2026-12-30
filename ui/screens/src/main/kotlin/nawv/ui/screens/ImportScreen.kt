@@ -62,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import nawv.data.local.DownloadedFileRecord
 import nawv.data.model.ErrorReport
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
@@ -228,6 +229,7 @@ fun ImportScreen(
     savedGitHubRepos: List<SavedGitHubRepo> = emptyList(),
     gitHubImportState: GitHubImportUiState = GitHubImportUiState(),
     exploreEntries: List<LocalArchiveEntry> = emptyList(),
+    downloadedFiles: List<DownloadedFileRecord> = emptyList(),
     pendingRedownload: PendingRedownloadPrompt? = null,
     onConfirmRedownload: () -> Unit = {},
     onOpenExistingDownload: () -> Unit = {},
@@ -239,6 +241,9 @@ fun ImportScreen(
     onOpenNawvUrl: (url: String, onError: (String) -> Unit) -> Unit = { _, _ -> },
     onAddAndDownloadGitHubRepo: (owner: String, repo: String, onError: (String) -> Unit) -> Unit = { _, _, _ -> },
     onDownloadLatestGitHubRepo: (SavedGitHubRepo) -> Unit = {},
+    onOpenDownloadedGitHubRepo: (SavedGitHubRepo, LocalArchiveEntry?, String?) -> Unit = { repo, _, _ ->
+        onDownloadLatestGitHubRepo(repo)
+    },
     onPickGitHubAssets: (SavedGitHubRepo) -> Unit = {},
     onCheckGitHubRepo: (SavedGitHubRepo) -> Unit = {},
     onCheckAllGitHubRepos: () -> Unit = {},
@@ -835,7 +840,9 @@ fun ImportScreen(
                 gitHubState = gitHubImportState,
                 isDownloading = remoteDownload.isDownloading || isExtractingZip,
                 exploreEntries = exploreEntries,
+                downloadedFiles = downloadedFiles,
                 onDownloadLatest = onDownloadLatestGitHubRepo,
+                onOpenDownloaded = onOpenDownloadedGitHubRepo,
                 onPickAssets = onPickGitHubAssets,
                 onCheckRepo = onCheckGitHubRepo,
                 onCheckAll = onCheckAllGitHubRepos,

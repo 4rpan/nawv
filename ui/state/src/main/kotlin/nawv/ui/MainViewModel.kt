@@ -147,7 +147,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         nawvRootDirProvider = { localExplorer.nawvRootDir },
         onKeystoreRestored = { restored ->
             _uiState.update { it.copy(keystoreInfo = restored) }
-            byoApk.updateLocalKeystoreFingerprint(restored.sha256Fingerprint)
         },
         onShowToast = ::showToast
     )
@@ -172,7 +171,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             keyProtectionStatus = protection
                         )
                     }
-                    byoApk.updateLocalKeystoreFingerprint(info.sha256Fingerprint)
                 }
             keyBackup.refreshDetectedBackup()
         }
@@ -614,6 +612,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 errorMessage = null
             )
         }
+        val selectedMatchKind = when (classification.category) {
+            AssetAbiCategory.SPLIT_ABI_MATCH -> ReleaseAssetCompatibility.SPLIT_ABI
+            AssetAbiCategory.UNIVERSAL_EXPLICIT -> ReleaseAssetCompatibility.UNIVERSAL
+            AssetAbiCategory.UNTAGGED -> ReleaseAssetCompatibility.UNTAGGED
+            AssetAbiCategory.INCOMPATIBLE_ABI -> ReleaseAssetCompatibility.UNSUPPORTED
+        }
+        val selectedAbi = when (classification.category) {
+            AssetAbiCategory.SPLIT_ABI_MATCH -> classification.matchedAbi
+            AssetAbiCategory.UNIVERSAL_EXPLICIT -> "universal"
+            AssetAbiCategory.UNTAGGED -> ""
+            AssetAbiCategory.INCOMPATIBLE_ABI -> classification.detectedAbis.joinToString(" / ")
+        }
         viewModelScope.launch {
             settingsStore.upsertSavedGitHubRepo(
                 SavedGitHubRepo(
@@ -625,14 +635,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastPublishedAt = release.publishedAt,
                     addedAtMillis = now,
                     lastCheckedAtMillis = now,
-                    lastAssetMatchKind = resolution.matchKind,
-                    lastAssetAbi = if (resolution.isSupported) {
-                        classification.abiBadgeLabel.ifBlank { resolution.matchedAbi }
-                    } else {
-                        resolution.matchedAbi
-                    },
+                    lastAssetMatchKind = selectedMatchKind,
+                    lastAssetAbi = selectedAbi,
                     lastReleaseAssetCount = release.assets.size,
-                    lastAssetHint = resolution.hintMessage
+                    lastAssetHint = if (selectedMatchKind == ReleaseAssetCompatibility.UNSUPPORTED) {
+                        resolution.hintMessage
+                    } else {
+                        ""
+                    }
                 )
             )
         }
@@ -652,6 +662,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ) { errMsg ->
             _gitHubImportState.update { it.copy(errorMessage = errMsg) }
         }
+    }
+
+    fun openDownloadedGitHubRepo(
+        saved: SavedGitHubRepo,
+        matchedEntry: LocalArchiveEntry?,
+        knownPackageName: String? = null
+    ) {
+        val localFileFromEntry = matchedEntry?.filePath?.takeIf { it.isNotBlank() }?.let(::File)
+            ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
+        if (localFileFromEntry != null) {
+            val kind = if (localFileFromEntry.name.endsWith(".zip", ignoreCase = true)) {
+                RemoteDownloadKind.ZIP
+            } else {
+                RemoteDownloadKind.APK
+            }
+            handleReadyDownloadedFile(
+                file = localFileFromEntry,
+                displayName = localFileFromEntry.name,
+                kind = kind,
+                isFreshDownload = false,
+                onError = { errMsg -> _gitHubImportState.update { it.copy(errorMessage = errMsg) } }
+            )
+            return
+        }
+        val uriFromEntry = matchedEntry?.uriString?.takeIf { it.isNotBlank() }?.let(Uri::parse)
+        if (uriFromEntry != null) {
+            showToast("Opening ${matchedEntry.rawFileName}")
+            byoApk.loadApkFromUri(uriFromEntry, deleteSourceAfterSign = false)
+            return
+        }
+        val recordedFile = settings.value.downloadedFiles.firstOrNull { record ->
+            (saved.lastAssetName.isNotBlank() &&
+                record.fileName.equals(saved.lastAssetName, ignoreCase = true)) ||
+                record.normalizedUrl.contains("/${saved.owner}/${saved.repo}/", ignoreCase = true)
+        }?.let { record ->
+            File(record.filePath).takeIf { it.exists() && it.isFile && it.length() > 0L }
+        }
+        if (recordedFile != null) {
+            val kind = if (recordedFile.name.endsWith(".zip", ignoreCase = true)) {
+                RemoteDownloadKind.ZIP
+            } else {
+                RemoteDownloadKind.APK
+            }
+            handleReadyDownloadedFile(
+                file = recordedFile,
+                displayName = recordedFile.name,
+                kind = kind,
+                isFreshDownload = false,
+                onError = { errMsg -> _gitHubImportState.update { it.copy(errorMessage = errMsg) } }
+            )
+            return
+        }
+        val pkg = knownPackageName?.takeIf { it.isNotBlank() }
+        if (pkg != null) {
+            val launchIntent = getApplication<Application>().packageManager.getLaunchIntentForPackage(pkg)
+            if (launchIntent != null) {
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runCatching { getApplication<Application>().startActivity(launchIntent) }
+                return
+            }
+        }
+        refreshAndDownloadGitHubRepo(saved, showPickerOnly = false)
     }
 
     fun removeSavedGitHubRepo(owner: String, repo: String) {
@@ -744,7 +816,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     resolution.matchKind == ReleaseAssetCompatibility.SPLIT_ABI &&
                         resolution.matchedAbi.isNotBlank() ->
                         "Fetching ${release.fullName} $tagLabel (${resolution.matchedAbi})"
-                    resolution.usedUniversalFallback ->
+                    resolution.matchKind == ReleaseAssetCompatibility.UNIVERSAL &&
+                        resolution.usedUniversalFallback ->
                         "No ${deviceAbis.firstOrNull().orEmpty()} split — using universal (${target.name})"
                     else ->
                         "Fetching ${release.fullName} $tagLabel (${target.name})"
@@ -901,7 +974,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { signManager.rotateKeystore() }
                 .onSuccess { info ->
                     _uiState.update { it.copy(keystoreInfo = info, isRotatingKey = false) }
-                    byoApk.updateLocalKeystoreFingerprint(info.sha256Fingerprint)
                     keyBackup.refreshExportBundle()
                     showToast("Signing key rotated")
                 }

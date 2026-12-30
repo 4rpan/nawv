@@ -79,6 +79,7 @@ enum class ReleaseAssetCompatibility {
     UNKNOWN,
     SPLIT_ABI,
     UNIVERSAL,
+    UNTAGGED,
     UNSUPPORTED,
     NO_ASSETS;
 
@@ -157,7 +158,7 @@ data class SavedGitHubRepo(
                     owner = NawvConfig.DEFAULT_GITHUB_OWNER,
                     repo = NawvConfig.DEFAULT_GITHUB_REPO,
                     lastTagName = "v1.4.0",
-                    lastAssetName = "nawv-v1.4.0-arm64-v8a.apk",
+                    lastAssetName = "nawv-arm64-v8a.apk",
                     lastAssetSizeBytes = 14_820_000L,
                     lastPublishedAt = formatIsoUtc(nowMillis - 2 * hour),
                     addedAtMillis = nowMillis - 30 * day,
@@ -165,7 +166,7 @@ data class SavedGitHubRepo(
                     downloadedTagName = "v1.3.2",
                     lastAssetMatchKind = ReleaseAssetCompatibility.SPLIT_ABI,
                     lastAssetAbi = "arm64-v8a",
-                    lastReleaseAssetCount = 3
+                    lastReleaseAssetCount = 5
                 ),
                 SavedGitHubRepo(
                     owner = "ImranR98",
@@ -177,8 +178,8 @@ data class SavedGitHubRepo(
                     addedAtMillis = nowMillis - 21 * day,
                     lastCheckedAtMillis = nowMillis - 35 * 60_000L,
                     downloadedTagName = "v1.1.38",
-                    lastAssetMatchKind = ReleaseAssetCompatibility.UNIVERSAL,
-                    lastAssetAbi = "universal",
+                    lastAssetMatchKind = ReleaseAssetCompatibility.UNTAGGED,
+                    lastAssetAbi = "",
                     lastReleaseAssetCount = 2
                 ),
                 SavedGitHubRepo(
@@ -191,8 +192,8 @@ data class SavedGitHubRepo(
                     addedAtMillis = nowMillis - 14 * day,
                     lastCheckedAtMillis = nowMillis - 2 * hour,
                     downloadedTagName = "v1.23.1",
-                    lastAssetMatchKind = ReleaseAssetCompatibility.UNIVERSAL,
-                    lastAssetAbi = "universal",
+                    lastAssetMatchKind = ReleaseAssetCompatibility.UNTAGGED,
+                    lastAssetAbi = "",
                     lastReleaseAssetCount = 1
                 ),
                 SavedGitHubRepo(

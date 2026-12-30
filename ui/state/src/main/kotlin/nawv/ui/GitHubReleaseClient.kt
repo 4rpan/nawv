@@ -19,7 +19,7 @@ import org.json.JSONObject
 enum class AssetAbiCategory {
     SPLIT_ABI_MATCH,
     UNIVERSAL_EXPLICIT,
-    UNIVERSAL_UNTAGGED,
+    UNTAGGED,
     INCOMPATIBLE_ABI
 }
 
@@ -37,7 +37,7 @@ data class GitHubAssetClassification(
         get() = when (category) {
             AssetAbiCategory.SPLIT_ABI_MATCH -> matchedAbi.ifBlank { detectedAbis.firstOrNull().orEmpty() }
             AssetAbiCategory.UNIVERSAL_EXPLICIT -> "Universal"
-            AssetAbiCategory.UNIVERSAL_UNTAGGED -> ""
+            AssetAbiCategory.UNTAGGED -> ""
             AssetAbiCategory.INCOMPATIBLE_ABI -> detectedAbis.joinToString(" / ")
         }
 }
@@ -52,7 +52,8 @@ data class GitHubAssetResolution(
     val isSupported: Boolean
         get() = preferredAsset != null &&
             (matchKind == ReleaseAssetCompatibility.SPLIT_ABI ||
-                matchKind == ReleaseAssetCompatibility.UNIVERSAL)
+                matchKind == ReleaseAssetCompatibility.UNIVERSAL ||
+                matchKind == ReleaseAssetCompatibility.UNTAGGED)
 }
 
 data class GitHubImportUiState(
@@ -252,8 +253,13 @@ object GitHubReleaseClient {
         if ("arm64" in tokenSet ||
             "arm64v8a" in tokenSet ||
             "aarch64" in tokenSet ||
+            "armv8" in tokenSet ||
+            "armv8a" in tokenSet ||
+            "armv8l" in tokenSet ||
             "v8a" in tokenSet ||
-            hasAdjacentTokens(tokens, "arm", "64")
+            hasAdjacentTokens(tokens, "arm", "64") ||
+            hasAdjacentTokens(tokens, "arm", "v8a") ||
+            hasAdjacentTokens(tokens, "arm", "v8")
         ) {
             abis.add("arm64-v8a")
         }
@@ -261,6 +267,7 @@ object GitHubReleaseClient {
         if ("armeabi" in tokenSet ||
             "armeabiv7a" in tokenSet ||
             "armv7a" in tokenSet ||
+            "armv7l" in tokenSet ||
             "armv7" in tokenSet ||
             "arm32" in tokenSet ||
             hasAdjacentTokens(tokens, "arm", "v7a") ||
@@ -270,7 +277,11 @@ object GitHubReleaseClient {
             abis.add("armeabi-v7a")
         }
 
-        if (hasAdjacentTokens(tokens, "x86", "64") || "x8664" in tokenSet || "amd64" in tokenSet) {
+        if (hasAdjacentTokens(tokens, "x86", "64") ||
+            "x8664" in tokenSet ||
+            "amd64" in tokenSet ||
+            "x64" in tokenSet
+        ) {
             abis.add("x86_64")
         }
 
@@ -327,7 +338,7 @@ object GitHubReleaseClient {
             )
             detectedAbis.isEmpty() -> GitHubAssetClassification(
                 asset = asset,
-                category = AssetAbiCategory.UNIVERSAL_UNTAGGED,
+                category = AssetAbiCategory.UNTAGGED,
                 detectedAbis = emptySet()
             )
             else -> {
@@ -397,12 +408,9 @@ object GitHubReleaseClient {
             )
         }
 
-        // 2. Fallback to universal (explicit universal first, then untagged)
+        // 2. Fallback to explicitly labeled universal asset
         val universalMatch = candidatePool
-            .filter {
-                it.category == AssetAbiCategory.UNIVERSAL_EXPLICIT ||
-                    it.category == AssetAbiCategory.UNIVERSAL_UNTAGGED
-            }
+            .filter { it.category == AssetAbiCategory.UNIVERSAL_EXPLICIT }
             .maxByOrNull { scoreAsset(it) }
         if (universalMatch != null) {
             val primaryAbi = normalizedDeviceAbis.firstOrNull().orEmpty()
@@ -416,6 +424,26 @@ object GitHubReleaseClient {
                 matchKind = ReleaseAssetCompatibility.UNIVERSAL,
                 matchedAbi = "universal",
                 usedUniversalFallback = hasSplitVariants,
+                hintMessage = hint
+            )
+        }
+
+        // 3. Fallback to untagged asset WITHOUT assuming or labeling it universal
+        val untaggedMatch = candidatePool
+            .filter { it.category == AssetAbiCategory.UNTAGGED }
+            .maxByOrNull { scoreAsset(it) }
+        if (untaggedMatch != null) {
+            val primaryAbi = normalizedDeviceAbis.firstOrNull().orEmpty()
+            val hint = if (hasSplitVariants && primaryAbi.isNotBlank()) {
+                "No $primaryAbi or universal build labeled — check Files if needed."
+            } else {
+                ""
+            }
+            return GitHubAssetResolution(
+                preferredAsset = untaggedMatch.asset,
+                matchKind = ReleaseAssetCompatibility.UNTAGGED,
+                matchedAbi = "",
+                usedUniversalFallback = false,
                 hintMessage = hint
             )
         }
@@ -467,7 +495,7 @@ object GitHubReleaseClient {
             AssetAbiCategory.SPLIT_ABI_MATCH ->
                 (5_000 - classification.matchedAbiIndex * 100).coerceAtLeast(3_000)
             AssetAbiCategory.UNIVERSAL_EXPLICIT -> 2_500
-            AssetAbiCategory.UNIVERSAL_UNTAGGED -> 2_000
+            AssetAbiCategory.UNTAGGED -> 2_000
             AssetAbiCategory.INCOMPATIBLE_ABI -> 500
         }
 
