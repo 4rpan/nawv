@@ -1,12 +1,10 @@
 package nawv.ui.screens
 
-import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -57,16 +55,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import nawv.appops.ManagedPackageInfo
@@ -77,7 +71,6 @@ import nawv.ui.components.GitHubCard
 import nawv.ui.components.GitHubPillBadge
 import nawv.ui.components.NawvIcons
 import nawv.ui.theme.LocalGitHubColors
-import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -500,31 +493,10 @@ private fun ManagedPackageRow(
 ) {
     val gh = LocalGitHubColors.current
     val p = rememberAppStorePalette()
-    val context = LocalContext.current
-    var iconBitmap by remember(app.packageId) { mutableStateOf<Bitmap?>(null) }
-
-    LaunchedEffect(app.packageId) {
-        iconBitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                context.packageManager.getApplicationIcon(app.packageId)
-                    .toBitmap(width = 128, height = 128)
-            }.getOrNull()
-        }
-    }
-
-    val initial = app.displayName.trim().firstOrNull()?.uppercase() ?: "A"
-    val fallbackGrad = remember(app.displayName) {
-        val pairs = listOf(
-            Color(0xFF007AFF) to Color(0xFF5AC8FA),
-            Color(0xFF5856D6) to Color(0xFFAF52DE),
-            Color(0xFF34C759) to Color(0xFF30D158),
-            Color(0xFFFF9500) to Color(0xFFFFCC00),
-            Color(0xFFFF2D55) to Color(0xFFFF6482),
-            Color(0xFF00C7BE) to Color(0xFF32ADE6)
-        )
-        pairs[abs(app.displayName.hashCode()) % pairs.size]
-    }
-    val iconShape = RoundedCornerShape(12.dp)
+    val iconBitmap = rememberResolvedAppIcon(
+        packageName = app.packageId,
+        versionCode = app.versionCode
+    )
 
     Column(
         modifier = Modifier
@@ -539,31 +511,14 @@ private fun ManagedPackageRow(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(iconShape)
-                    .background(Brush.linearGradient(listOf(fallbackGrad.first, fallbackGrad.second))),
-                contentAlignment = Alignment.Center
-            ) {
-                if (iconBitmap != null) {
-                    Image(
-                        bitmap = iconBitmap!!.asImageBitmap(),
-                        contentDescription = app.displayName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(iconShape)
-                    )
-                } else {
-                    Text(
-                        text = initial,
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
+            AppIconBadge(
+                bitmap = iconBitmap,
+                contentDescription = app.displayName,
+                size = 48.dp,
+                cornerRadius = 12.dp,
+                fallbackIconSize = 26.dp,
+                fallbackTint = gh.successFg
+            )
             Spacer(modifier = Modifier.width(12.dp))
             Column(
                 modifier = Modifier

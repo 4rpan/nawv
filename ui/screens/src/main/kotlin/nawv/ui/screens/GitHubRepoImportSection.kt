@@ -17,7 +17,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -50,6 +49,8 @@ import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.SavedGitHubRepo
 import nawv.ui.GitHubImportUiState
+import nawv.ui.LocalArchiveEntry
+import nawv.ui.LocalEntryType
 import nawv.ui.components.GitHubPillBadge
 import nawv.ui.theme.LocalGitHubColors
 import nawv.ui.theme.MonoDetailStyle
@@ -59,6 +60,7 @@ internal fun SavedGitHubReposSection(
     savedRepos: List<SavedGitHubRepo>,
     gitHubState: GitHubImportUiState,
     isDownloading: Boolean,
+    exploreEntries: List<LocalArchiveEntry> = emptyList(),
     onDownloadLatest: (SavedGitHubRepo) -> Unit,
     onPickAssets: (SavedGitHubRepo) -> Unit,
     onCheckRepo: (SavedGitHubRepo) -> Unit,
@@ -112,8 +114,12 @@ internal fun SavedGitHubReposSection(
             val isThisFetching = gitHubState.isFetchingRelease &&
                 gitHubState.activeRepoKey == repo.storageKey
             val isThisChecking = isCheckingAny || gitHubState.checkingRepoKey == repo.storageKey
+            val matchedApk = remember(repo, exploreEntries) {
+                findMatchingApkForRepo(repo, exploreEntries)
+            }
             TrackedRepoCard(
                 repo = repo,
+                matchedApk = matchedApk,
                 isFetching = isThisFetching,
                 isChecking = isThisChecking,
                 isAnyBusy = isBusy,
@@ -135,6 +141,7 @@ internal fun SavedGitHubReposSection(
 @Composable
 private fun TrackedRepoCard(
     repo: SavedGitHubRepo,
+    matchedApk: LocalArchiveEntry?,
     isFetching: Boolean,
     isChecking: Boolean,
     isAnyBusy: Boolean,
@@ -145,6 +152,17 @@ private fun TrackedRepoCard(
 ) {
     val gh = LocalGitHubColors.current
     val context = LocalContext.current
+    val knownPackageName = remember(repo.owner, repo.repo, matchedApk?.packageName, context) {
+        resolveKnownRepoPackageName(context, repo, matchedApk)
+    }
+    val repoIconBitmap = rememberResolvedAppIcon(
+        filePath = matchedApk?.filePath,
+        uriString = matchedApk?.uriString,
+        sizeBytes = matchedApk?.sizeBytes ?: 0L,
+        lastModifiedMillis = matchedApk?.lastModifiedMillis ?: 0L,
+        packageName = knownPackageName,
+        versionCode = matchedApk?.versionCode ?: 0L
+    )
 
     val hasUpdate = repo.hasUpdateAvailable
     val isUpToDate = repo.isUpToDate
@@ -240,47 +258,61 @@ private fun TrackedRepoCard(
             .testTag("saved_github_repo_${repo.owner}_${repo.repo}")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Top info section: repo identity, clear status, and key release metadata
-            Column(
+            // Top info section: app icon, repo identity, clear status, and key release metadata
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                AppIconBadge(
+                    bitmap = repoIconBitmap,
+                    contentDescription = repo.fullName,
+                    size = 40.dp,
+                    cornerRadius = 10.dp,
+                    fallbackIconSize = 22.dp,
+                    fallbackTint = gh.successFg
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = titleText,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontSize = 14.5.sp,
+                                letterSpacing = (-0.1).sp
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        )
+                        StatusIndicator(
+                            isChecking = isChecking,
+                            hasUpdate = hasUpdate,
+                            isUpToDate = isUpToDate,
+                            hasReleaseInfo = hasReleaseInfo
+                        )
+                    }
+
                     Text(
-                        text = titleText,
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontSize = 14.5.sp,
-                            letterSpacing = (-0.1).sp
+                        text = metaText,
+                        style = MonoDetailStyle.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = if (hasUpdate) FontWeight.Medium else FontWeight.Normal
                         ),
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 10.dp)
-                    )
-                    StatusIndicator(
-                        isChecking = isChecking,
-                        hasUpdate = hasUpdate,
-                        isUpToDate = isUpToDate,
-                        hasReleaseInfo = hasReleaseInfo
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-
-                Text(
-                    text = metaText,
-                    style = MonoDetailStyle.copy(
-                        fontSize = 11.5.sp,
-                        fontWeight = if (hasUpdate) FontWeight.Medium else FontWeight.Normal
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
 
             HorizontalDivider(thickness = 0.75.dp, color = gh.border)
@@ -485,6 +517,7 @@ private fun formatRelativeTime(epochMillis: Long): String {
 @Composable
 internal fun GitHubAssetPickerDialog(
     release: GitHubLatestRelease,
+    exploreEntries: List<LocalArchiveEntry> = emptyList(),
     onSelectAsset: (GitHubReleaseAsset) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -537,17 +570,55 @@ internal fun GitHubAssetPickerDialog(
                             .clip(RoundedCornerShape(12.dp))
                             .clickable { onSelectAsset(asset) }
                     ) {
+                        val matchedAssetEntry = if (asset.isApk) {
+                            remember(asset.name, exploreEntries) {
+                                exploreEntries.firstOrNull {
+                                    it.type == LocalEntryType.APK &&
+                                        it.rawFileName.equals(asset.name, ignoreCase = true)
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        val assetIconBitmap = if (asset.isApk) {
+                            rememberResolvedAppIcon(
+                                filePath = matchedAssetEntry?.filePath,
+                                uriString = matchedAssetEntry?.uriString,
+                                sizeBytes = matchedAssetEntry?.sizeBytes ?: 0L,
+                                lastModifiedMillis = matchedAssetEntry?.lastModifiedMillis ?: 0L,
+                                packageName = matchedAssetEntry?.packageName,
+                                versionCode = matchedAssetEntry?.versionCode ?: 0L
+                            )
+                        } else {
+                            null
+                        }
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(
-                                imageVector = if (asset.isApk) Icons.Filled.Android else Icons.Filled.FolderZip,
-                                contentDescription = null,
-                                tint = if (asset.isApk) gh.accentBright else gh.warning,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            if (asset.isApk) {
+                                AppIconBadge(
+                                    bitmap = assetIconBitmap,
+                                    contentDescription = asset.name,
+                                    size = 30.dp,
+                                    cornerRadius = 8.dp,
+                                    fallbackIconSize = 18.dp,
+                                    fallbackTint = gh.accentBright
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.size(30.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.FolderZip,
+                                        contentDescription = null,
+                                        tint = gh.warning,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = asset.name,

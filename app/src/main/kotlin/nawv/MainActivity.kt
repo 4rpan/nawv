@@ -540,6 +540,7 @@ private fun NawvApp(
                                                         prefilledUrl = prefilledImportUrl,
                                                         savedGitHubRepos = settings.savedGitHubRepos,
                                                         gitHubImportState = gitHubImportState,
+                                                        exploreEntries = explorerState.entries,
                                                         pendingRedownload = pendingRedownload,
                                                         onConfirmRedownload = viewModel::confirmPendingRedownload,
                                                         onOpenExistingDownload = viewModel::openExistingPendingDownload,

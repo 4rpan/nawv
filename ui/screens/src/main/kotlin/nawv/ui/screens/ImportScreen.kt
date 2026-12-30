@@ -68,6 +68,7 @@ import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.GitHubRepoRef
 import nawv.data.model.SavedGitHubRepo
 import nawv.ui.GitHubImportUiState
+import nawv.ui.LocalArchiveEntry
 import nawv.ui.NawvDeepLink
 import nawv.ui.NawvDeepLinkParser
 import nawv.ui.PendingRedownloadPrompt
@@ -226,6 +227,7 @@ fun ImportScreen(
     prefilledUrl: String? = null,
     savedGitHubRepos: List<SavedGitHubRepo> = emptyList(),
     gitHubImportState: GitHubImportUiState = GitHubImportUiState(),
+    exploreEntries: List<LocalArchiveEntry> = emptyList(),
     pendingRedownload: PendingRedownloadPrompt? = null,
     onConfirmRedownload: () -> Unit = {},
     onOpenExistingDownload: () -> Unit = {},
@@ -448,6 +450,7 @@ fun ImportScreen(
     gitHubImportState.latestRelease?.let { release ->
         GitHubAssetPickerDialog(
             release = release,
+            exploreEntries = exploreEntries,
             onSelectAsset = { asset -> onSelectGitHubAsset(release, asset) },
             onDismiss = onDismissGitHubAssetPicker
         )
@@ -829,6 +832,7 @@ fun ImportScreen(
                 savedRepos = savedGitHubRepos,
                 gitHubState = gitHubImportState,
                 isDownloading = remoteDownload.isDownloading || isExtractingZip,
+                exploreEntries = exploreEntries,
                 onDownloadLatest = onDownloadLatestGitHubRepo,
                 onPickAssets = onPickGitHubAssets,
                 onCheckRepo = onCheckGitHubRepo,

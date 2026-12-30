@@ -35,7 +35,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -714,7 +713,18 @@ private fun FlatArchiveRow(
     val canDeleteInstalled = isApk && entry.isInstalled
     val isBusy = isUnzipping || isInstalling || isDeleting
     val iconTint = if (isApk) gh.successFg else gh.warning
-    val icon = if (isApk) Icons.Filled.Android else Icons.Filled.FolderZip
+    val apkIconBitmap = if (isApk) {
+        rememberResolvedAppIcon(
+            filePath = entry.filePath,
+            uriString = entry.uriString,
+            sizeBytes = entry.sizeBytes,
+            lastModifiedMillis = entry.lastModifiedMillis,
+            packageName = entry.packageName,
+            versionCode = entry.versionCode
+        )
+    } else {
+        null
+    }
     val meta = buildList {
         add(if (isApk) "APK" else "ZIP")
         if (canDeleteInstalled) add("Installed")
@@ -736,28 +746,41 @@ private fun FlatArchiveRow(
                 .padding(
                     start = 16.dp,
                     end = if (canDeleteInstalled) 6.dp else 16.dp,
-                    top = 13.dp,
-                    bottom = 13.dp
+                    top = 12.dp,
+                    bottom = 12.dp
                 ),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier.size(32.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                if (isUnzipping || isInstalling || isDeleting) {
-                    CircularProgressIndicator(
-                        strokeWidth = 2.dp,
-                        color = if (isDeleting) gh.danger else iconTint,
-                        modifier = Modifier.size(20.dp)
-                    )
-                } else {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = if (isApk) "APK" else "ZIP",
-                        tint = iconTint,
-                        modifier = Modifier.size(24.dp)
-                    )
+            if (isApk) {
+                AppIconBadge(
+                    bitmap = apkIconBitmap,
+                    contentDescription = entry.displayName,
+                    size = 38.dp,
+                    cornerRadius = 10.dp,
+                    fallbackIconSize = 22.dp,
+                    fallbackTint = gh.successFg,
+                    isBusy = isBusy,
+                    busyColor = if (isDeleting) gh.danger else gh.successFg
+                )
+            } else {
+                Box(
+                    modifier = Modifier.size(38.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = iconTint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.FolderZip,
+                            contentDescription = "ZIP",
+                            tint = iconTint,
+                            modifier = Modifier.size(25.dp)
+                        )
+                    }
                 }
             }
             Spacer(modifier = Modifier.width(12.dp))
@@ -849,7 +872,7 @@ private fun FlatArchiveRow(
         }
         if (showDivider) {
             HorizontalDivider(
-                modifier = Modifier.padding(start = 60.dp, end = 16.dp),
+                modifier = Modifier.padding(start = 66.dp, end = 16.dp),
                 thickness = 0.5.dp,
                 color = gh.border
             )
