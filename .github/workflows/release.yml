@@ -21,16 +21,16 @@ on:
         required: false
         type: boolean
         default: false
-      build_abi_splits:
-        description: "Build per-ABI release APKs (arm64-v8a, armeabi-v7a, x86_64, x86)"
+      build_other_abis:
+        description: "Build additional split ABI release APKs (armeabi-v7a, x86_64, x86). arm64-v8a is always built by default."
         required: false
         type: boolean
-        default: true
+        default: false
       build_universal:
         description: "Build universal release APK (all ABIs)"
         required: false
         type: boolean
-        default: true
+        default: false
       skip_release:
         description: "Skip Release (do not assemble or publish the signed release APK)"
         required: false
@@ -46,13 +46,14 @@ concurrency:
 
 jobs:
   prepare:
-    name: Validate Inputs
+    name: Validate Inputs & Secrets
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       version_name: ${{ steps.meta.outputs.version_name }}
       version_code: ${{ steps.meta.outputs.version_code }}
-      build_abi_splits: ${{ steps.meta.outputs.build_abi_splits }}
+      build_other_abis: ${{ steps.meta.outputs.build_other_abis }}
       build_universal: ${{ steps.meta.outputs.build_universal }}
     steps:
       - name: Validate inputs and compute version metadata
@@ -62,7 +63,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_ABI_SPLITS: ${{ inputs.build_abi_splits }}
+          INPUT_OTHER_ABIS: ${{ inputs.build_other_abis }}
           INPUT_UNIVERSAL: ${{ inputs.build_universal }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           RUN_TESTS: ${{ inputs.run_tests }}
@@ -71,12 +72,12 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             VERSION_RAW="$REF_NAME"
             SKIP_RELEASE="false"
-            BUILD_ABI_SPLITS="true"
-            BUILD_UNIVERSAL="true"
+            BUILD_OTHER_ABIS="false"
+            BUILD_UNIVERSAL="false"
           else
             VERSION_RAW="$(echo "$INPUT_VERSION" | xargs)"
-            BUILD_ABI_SPLITS="${INPUT_ABI_SPLITS:-true}"
-            BUILD_UNIVERSAL="${INPUT_UNIVERSAL:-true}"
+            BUILD_OTHER_ABIS="${INPUT_OTHER_ABIS:-false}"
+            BUILD_UNIVERSAL="${INPUT_UNIVERSAL:-false}"
           fi
 
           if [[ "$SKIP_RELEASE" == "true" ]]; then
@@ -87,10 +88,6 @@ jobs:
           else
             if [[ -z "$VERSION_RAW" ]]; then
               echo "::error::Release version input is required when Skip Release is false."
-              exit 1
-            fi
-            if [[ "$BUILD_ABI_SPLITS" != "true" && "$BUILD_UNIVERSAL" != "true" ]]; then
-              echo "::error::Enable at least one of build_abi_splits or build_universal."
               exit 1
             fi
           fi
@@ -118,18 +115,48 @@ jobs:
             echo "release_tag=$RELEASE_TAG"
             echo "version_name=$VERSION_NAME"
             echo "version_code=$VERSION_CODE"
-            echo "build_abi_splits=$BUILD_ABI_SPLITS"
+            echo "build_other_abis=$BUILD_OTHER_ABIS"
             echo "build_universal=$BUILD_UNIVERSAL"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Verify required release signing secrets
+        if: github.event_name == 'push' || !inputs.skip_release
+        shell: bash
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          MISSING=()
+          if [[ -z "$(printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '[:space:]')" ]]; then
+            MISSING+=(SIGNING_KEYSTORE_BASE64)
+          fi
+          if [[ -z "$SECRET_STORE_PASS" ]]; then
+            MISSING+=(SIGNING_STORE_PASSWORD)
+          fi
+          if [[ -z "$SECRET_KEY_ALIAS" ]]; then
+            MISSING+=(SIGNING_KEY_ALIAS)
+          fi
+          if [[ -z "$SECRET_KEY_PASS" ]]; then
+            MISSING+=(SIGNING_KEY_PASSWORD)
+          fi
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::Missing required release signing secret(s): ${MISSING[*]}. Aborting release build."
+            exit 1
+          fi
 
   test:
     name: Unit Tests
     needs: prepare
     if: github.event_name == 'workflow_dispatch' && inputs.run_tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Use preinstalled JDK 21 & Android SDK
         shell: bash
@@ -152,6 +179,7 @@ jobs:
         with:
           name: unit-test-reports
           path: "**/build/reports/tests/**"
+          retention-days: 7
           if-no-files-found: ignore
 
   build-debug:
@@ -159,9 +187,12 @@ jobs:
     needs: prepare
     if: github.event_name == 'workflow_dispatch' && inputs.build_debug
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Use preinstalled JDK 21 & Android SDK
         shell: bash
@@ -196,7 +227,6 @@ jobs:
           fi
 
       - name: Build debug APK
-        id: build
         shell: bash
         env:
           VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
@@ -211,9 +241,14 @@ jobs:
             GRADLE_ARGS+=("-PciVersionCode=${VERSION_CODE}")
           fi
 
+          rm -rf app/build/outputs/apk/debug
           ./gradlew :app:assembleDebug "${GRADLE_ARGS[@]}"
 
-          DEBUG_APK="$(find app/build/outputs/apk/debug -maxdepth 2 -name '*.apk' | head -n 1)"
+      - name: Stage debug APK
+        id: stage
+        shell: bash
+        run: |
+          DEBUG_APK="$(find app/build/outputs/apk/debug -maxdepth 2 -type f -name '*.apk' | head -n 1 || true)"
           if [[ -z "$DEBUG_APK" ]]; then
             echo "::error::Could not find built debug APK under app/build/outputs/apk/debug."
             exit 1
@@ -229,7 +264,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: debug-apk
-          path: ${{ steps.build.outputs.debug_apk }}
+          path: ${{ steps.stage.outputs.debug_apk }}
+          compression-level: 0
+          retention-days: 7
           if-no-files-found: error
 
   build-release:
@@ -237,9 +274,57 @@ jobs:
     needs: prepare
     if: github.event_name == 'push' || !inputs.skip_release
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
+      - name: Decode & validate release signing keystore
+        id: keystore
+        shell: bash
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          MISSING=()
+          if [[ -z "$(printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '[:space:]')" ]]; then
+            MISSING+=(SIGNING_KEYSTORE_BASE64)
+          fi
+          if [[ -z "$SECRET_STORE_PASS" ]]; then
+            MISSING+=(SIGNING_STORE_PASSWORD)
+          fi
+          if [[ -z "$SECRET_KEY_ALIAS" ]]; then
+            MISSING+=(SIGNING_KEY_ALIAS)
+          fi
+          if [[ -z "$SECRET_KEY_PASS" ]]; then
+            MISSING+=(SIGNING_KEY_PASSWORD)
+          fi
+          if [[ ${#MISSING[@]} -gt 0 ]]; then
+            echo "::error::Missing required release signing secret(s): ${MISSING[*]}. Aborting release build."
+            exit 1
+          fi
+
+          KS_FILE="${RUNNER_TEMP}/ci-release.keystore"
+          if ! printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_FILE"; then
+            echo "::error::Failed to decode SIGNING_KEYSTORE_BASE64 secret."
+            rm -f "$KS_FILE"
+            exit 1
+          fi
+          if ! keytool -list -keystore "$KS_FILE" -storepass "$SECRET_STORE_PASS" -alias "$SECRET_KEY_ALIAS" >/dev/null 2>&1; then
+            echo "::error::SIGNING_KEYSTORE_BASE64 could not be opened with the provided SIGNING_STORE_PASSWORD / SIGNING_KEY_ALIAS."
+            rm -f "$KS_FILE"
+            exit 1
+          fi
+          {
+            echo "ks_path=$KS_FILE"
+            echo "ks_store_pass=$SECRET_STORE_PASS"
+            echo "ks_alias=$SECRET_KEY_ALIAS"
+            echo "ks_key_pass=$SECRET_KEY_PASS"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Use preinstalled JDK 21 & Android SDK
         shell: bash
@@ -253,74 +338,12 @@ jobs:
       - name: Cache Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare release signing keystore
-        id: keystore
-        shell: bash
-        env:
-          SECRET_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
-          SECRET_STORE_PASS: ${{ secrets.SIGNING_STORE_PASSWORD }}
-          SECRET_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
-          SECRET_KEY_PASS: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: |
-          KS_FILE="ci-release.keystore"
-          if [[ -n "$SECRET_KEYSTORE_B64" && -n "$SECRET_STORE_PASS" && -n "$SECRET_KEY_ALIAS" && -n "$SECRET_KEY_PASS" ]]; then
-            echo "Using repository signing secrets."
-            if ! printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS_FILE"; then
-              echo "::error::Failed to decode SIGNING_KEYSTORE_BASE64 secret."
-              rm -f "$KS_FILE"
-              exit 1
-            fi
-            if ! keytool -list -keystore "$KS_FILE" -storepass "$SECRET_STORE_PASS" -alias "$SECRET_KEY_ALIAS" >/dev/null 2>&1; then
-              echo "::error::SIGNING_KEYSTORE_BASE64 could not be opened with the provided SIGNING_STORE_PASSWORD / SIGNING_KEY_ALIAS."
-              rm -f "$KS_FILE"
-              exit 1
-            fi
-            {
-              echo "ks_path=$KS_FILE"
-              echo "ks_store_pass=$SECRET_STORE_PASS"
-              echo "ks_alias=$SECRET_KEY_ALIAS"
-              echo "ks_key_pass=$SECRET_KEY_PASS"
-            } >> "$GITHUB_OUTPUT"
-          else
-            echo "No release signing secrets set; signing with debug keystore for installable release APK."
-            USED_REPO_DEBUG=false
-            if [[ -s debug.keystore.base64 ]]; then
-              if base64 -d debug.keystore.base64 > "$KS_FILE" 2>/dev/null && \
-                 keytool -list -keystore "$KS_FILE" -storepass android -alias androiddebugkey >/dev/null 2>&1; then
-                USED_REPO_DEBUG=true
-                echo "Decoded repository debug.keystore.base64."
-              else
-                rm -f "$KS_FILE"
-              fi
-            fi
-            if [[ "$USED_REPO_DEBUG" != "true" ]]; then
-              keytool -genkeypair \
-                -v \
-                -keystore "$KS_FILE" \
-                -storetype PKCS12 \
-                -alias androiddebugkey \
-                -storepass android \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
-            {
-              echo "ks_path=$KS_FILE"
-              echo "ks_store_pass=android"
-              echo "ks_alias=androiddebugkey"
-              echo "ks_key_pass=android"
-            } >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build & verify signed release APKs & checksums
-        id: build
+      - name: Build release APKs
         shell: bash
         env:
           VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
           VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
-          BUILD_ABI_SPLITS: ${{ needs.prepare.outputs.build_abi_splits }}
+          BUILD_OTHER_ABIS: ${{ needs.prepare.outputs.build_other_abis }}
           BUILD_UNIVERSAL: ${{ needs.prepare.outputs.build_universal }}
           KS_PATH: ${{ steps.keystore.outputs.ks_path }}
           KS_STORE_PASS: ${{ steps.keystore.outputs.ks_store_pass }}
@@ -334,7 +357,8 @@ jobs:
             "-PciKeyAlias=${KS_ALIAS}"
             "-PciKeyPassword=${KS_KEY_PASS}"
             "-PciVersionName=${VERSION_NAME}"
-            "-PciAbiSplits=${BUILD_ABI_SPLITS}"
+            "-PciConfigureAbis=true"
+            "-PciIncludeOtherAbis=${BUILD_OTHER_ABIS}"
             "-PciIncludeUniversal=${BUILD_UNIVERSAL}"
             --stacktrace
           )
@@ -342,36 +366,46 @@ jobs:
             GRADLE_ARGS+=("-PciVersionCode=${VERSION_CODE}")
           fi
 
+          rm -rf app/build/outputs/apk/release
           ./gradlew :app:assembleRelease "${GRADLE_ARGS[@]}"
 
+      - name: Clean up temporary release keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/ci-release.keystore"
+
+      - name: Stage release APKs
+        id: stage
+        shell: bash
+        env:
+          BUILD_OTHER_ABIS: ${{ needs.prepare.outputs.build_other_abis }}
+          BUILD_UNIVERSAL: ${{ needs.prepare.outputs.build_universal }}
+        run: |
           OUT_DIR="app/build/outputs/apk/release-staged"
           rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR"
 
-          if [[ "$BUILD_ABI_SPLITS" == "true" ]]; then
-            for ABI in arm64-v8a armeabi-v7a x86_64 x86; do
-              MATCH="$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*-${ABI}-*.apk" | head -n 1 || true)"
-              if [[ -n "$MATCH" ]]; then
-                cp "$MATCH" "${OUT_DIR}/nawv-${ABI}.apk"
-              else
-                echo "::warning::Expected ABI split APK for ${ABI} was not found."
-              fi
-            done
-            if [[ "$BUILD_UNIVERSAL" == "true" ]]; then
-              UNIV="$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*-universal-*.apk" | head -n 1 || true)"
-              if [[ -z "$UNIV" ]]; then
-                echo "::error::Could not find built universal release APK under app/build/outputs/apk/release."
-                exit 1
-              fi
-              cp "$UNIV" "${OUT_DIR}/nawv-universal.apk"
-            fi
-          else
-            SINGLE_APK="$(find app/build/outputs/apk/release -maxdepth 2 -type f -name '*.apk' | head -n 1 || true)"
-            if [[ -z "$SINGLE_APK" ]]; then
-              echo "::error::Could not find built signed release APK under app/build/outputs/apk/release."
+          EXPECTED_ABIS=(arm64-v8a)
+          if [[ "$BUILD_OTHER_ABIS" == "true" ]]; then
+            EXPECTED_ABIS+=(armeabi-v7a x86_64 x86)
+          fi
+
+          for ABI in "${EXPECTED_ABIS[@]}"; do
+            MATCH="$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*-${ABI}-*.apk" | head -n 1 || true)"
+            if [[ -z "$MATCH" ]]; then
+              echo "::error::Expected ABI split APK for ${ABI} was not found under app/build/outputs/apk/release."
               exit 1
             fi
-            cp "$SINGLE_APK" "${OUT_DIR}/nawv-universal.apk"
+            cp "$MATCH" "${OUT_DIR}/nawv-${ABI}.apk"
+          done
+
+          if [[ "$BUILD_UNIVERSAL" == "true" ]]; then
+            UNIV="$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*-universal-*.apk" | head -n 1 || true)"
+            if [[ -z "$UNIV" ]]; then
+              echo "::error::Could not find built universal release APK under app/build/outputs/apk/release."
+              exit 1
+            fi
+            cp "$UNIV" "${OUT_DIR}/nawv-universal.apk"
           fi
 
           shopt -s nullglob
@@ -382,34 +416,95 @@ jobs:
             exit 1
           fi
 
+          echo "artifact_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK signatures
+        shell: bash
+        env:
+          OUT_DIR: ${{ steps.stage.outputs.artifact_dir }}
+        run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           APKSIGNER=""
           if [[ -n "$SDK_ROOT" && -d "$SDK_ROOT/build-tools" ]]; then
             APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1 || true)"
           fi
+          if [[ -z "$APKSIGNER" ]]; then
+            echo "::error::apksigner not found under Android SDK build-tools; cannot verify release APK signatures."
+            exit 1
+          fi
+
+          shopt -s nullglob
+          STAGED_APKS=("${OUT_DIR}"/*.apk)
+          shopt -u nullglob
+          if [[ ${#STAGED_APKS[@]} -eq 0 ]]; then
+            echo "::error::No staged APKs found under ${OUT_DIR}."
+            exit 1
+          fi
+
+          LOG_DIR="${RUNNER_TEMP}/apksigner-logs"
+          rm -rf "$LOG_DIR"
+          mkdir -p "$LOG_DIR"
+
+          PIDS=()
+          NAMES=()
+          for APK in "${STAGED_APKS[@]}"; do
+            APK_NAME="$(basename "$APK")"
+            NAMES+=("$APK_NAME")
+            "$APKSIGNER" verify --print-certs "$APK" > "${LOG_DIR}/${APK_NAME}.log" 2>&1 &
+            PIDS+=("$!")
+          done
+
+          FAILED=0
+          for i in "${!PIDS[@]}"; do
+            APK_NAME="${NAMES[$i]}"
+            if wait "${PIDS[$i]}"; then
+              echo "=== Verified ${APK_NAME} ==="
+              cat "${LOG_DIR}/${APK_NAME}.log"
+            else
+              echo "::error::Signature verification failed for ${APK_NAME}."
+              cat "${LOG_DIR}/${APK_NAME}.log"
+              FAILED=1
+            fi
+          done
+          rm -rf "$LOG_DIR"
+          exit "$FAILED"
+
+      - name: Generate SHA-256 checksums & summary
+        shell: bash
+        env:
+          OUT_DIR: ${{ steps.stage.outputs.artifact_dir }}
+        run: |
+          shopt -s nullglob
+          STAGED_APKS=("${OUT_DIR}"/*.apk)
+          shopt -u nullglob
+
+          {
+            echo "### Signed Release APKs"
+            echo ""
+            echo "| File | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           for APK in "${STAGED_APKS[@]}"; do
             APK_NAME="$(basename "$APK")"
-            if [[ -n "$APKSIGNER" ]]; then
-              echo "Verifying APK signature for ${APK_NAME}"
-              "$APKSIGNER" verify --print-certs "$APK"
-            fi
             (
               cd "$OUT_DIR"
               sha256sum "$APK_NAME" > "${APK_NAME}.sha256"
             )
+            HASH="$(awk '{print $1}' "${OUT_DIR}/${APK_NAME}.sha256")"
+            SIZE="$(du -h "$APK" | awk '{print $1}')"
+            echo "| \`${APK_NAME}\` | ${SIZE} | \`${HASH}\` |" >> "$GITHUB_STEP_SUMMARY"
           done
-
-          rm -f "$KS_PATH" ci-release.keystore
-          echo "artifact_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Upload signed release APK artifacts
         uses: actions/upload-artifact@v4
         with:
           name: signed-release-apks-${{ needs.prepare.outputs.version_name }}
           path: |
-            ${{ steps.build.outputs.artifact_dir }}/*.apk
-            ${{ steps.build.outputs.artifact_dir }}/*.apk.sha256
+            ${{ steps.stage.outputs.artifact_dir }}/*.apk
+            ${{ steps.stage.outputs.artifact_dir }}/*.apk.sha256
+          compression-level: 0
+          retention-days: 7
           if-no-files-found: error
 
   publish-release:
@@ -422,12 +517,10 @@ jobs:
       needs.build-release.result == 'success' &&
       (needs.test.result == 'success' || needs.test.result == 'skipped')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Download signed release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -437,7 +530,9 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          TARGET_SHA: ${{ github.sha }}
         shell: bash
         run: |
           shopt -s nullglob
@@ -454,6 +549,6 @@ jobs:
             gh release create "$RELEASE_TAG" \
               "${ASSETS[@]}" \
               --title "Release $RELEASE_TAG" \
-              --target "$GITHUB_SHA" \
+              --target "$TARGET_SHA" \
               --generate-notes
           fi
