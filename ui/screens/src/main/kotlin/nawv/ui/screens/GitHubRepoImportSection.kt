@@ -1,5 +1,6 @@
 package nawv.ui.screens
 
+import android.os.Build
 import android.text.format.Formatter
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -18,6 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -47,8 +50,12 @@ import java.util.Locale
 import java.util.TimeZone
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
+import nawv.data.model.ReleaseAssetCompatibility
 import nawv.data.model.SavedGitHubRepo
+import nawv.ui.AssetAbiCategory
+import nawv.ui.GitHubAssetResolution
 import nawv.ui.GitHubImportUiState
+import nawv.ui.GitHubReleaseClient
 import nawv.ui.LocalArchiveEntry
 import nawv.ui.LocalEntryType
 import nawv.ui.components.GitHubPillBadge
@@ -167,6 +174,9 @@ private fun TrackedRepoCard(
     val hasUpdate = repo.hasUpdateAvailable
     val isUpToDate = repo.isUpToDate
     val hasReleaseInfo = repo.lastTagName.isNotBlank()
+    val hasNoAssets = hasReleaseInfo && repo.lastAssetMatchKind == ReleaseAssetCompatibility.NO_ASSETS
+    val isAssetUnsupported = repo.isAssetUnsupported
+    val canPickFiles = repo.canPickAssetsManually
 
     val sizeLabel = remember(repo.lastAssetSizeBytes, context) {
         if (repo.lastAssetSizeBytes > 0L) {
@@ -179,6 +189,13 @@ private fun TrackedRepoCard(
         when {
             repo.lastAssetName.endsWith(".apk", ignoreCase = true) -> "APK"
             repo.lastAssetName.endsWith(".zip", ignoreCase = true) -> "ZIP"
+            else -> ""
+        }
+    }
+    val abiLabel = remember(repo.lastAssetMatchKind, repo.lastAssetAbi) {
+        when (repo.lastAssetMatchKind) {
+            ReleaseAssetCompatibility.SPLIT_ABI -> repo.lastAssetAbi
+            ReleaseAssetCompatibility.UNIVERSAL -> if (repo.lastAssetAbi.isNotBlank()) "Universal" else ""
             else -> ""
         }
     }
@@ -202,17 +219,19 @@ private fun TrackedRepoCard(
         }
     }
 
-    val metaText = remember(repo.downloadedTagName, repo.lastTagName, hasUpdate, sizeLabel, assetKind, timeLabel, gh) {
+    val primaryMetaText = remember(
+        repo.downloadedTagName,
+        repo.lastTagName,
+        hasUpdate,
+        timeLabel,
+        gh
+    ) {
         buildAnnotatedString {
             val parts = mutableListOf<Pair<String, Color>>()
             if (hasUpdate) {
                 parts.add("${repo.downloadedTagName} → ${repo.lastTagName}" to gh.accentBright)
             } else if (repo.lastTagName.isNotBlank()) {
                 parts.add(repo.lastTagName to gh.inkPrimary)
-            }
-            if (sizeLabel.isNotBlank()) {
-                val combined = if (assetKind.isNotBlank()) "$sizeLabel $assetKind" else sizeLabel
-                parts.add(combined to gh.inkSecondary)
             }
             if (timeLabel.isNotBlank()) {
                 parts.add(timeLabel to gh.inkMuted)
@@ -225,7 +244,7 @@ private fun TrackedRepoCard(
                 parts.forEachIndexed { index, (label, color) ->
                     if (index > 0) {
                         withStyle(SpanStyle(color = gh.inkMuted.copy(alpha = 0.6f))) {
-                            append("  ·  ")
+                            append(" · ")
                         }
                     }
                     withStyle(SpanStyle(color = color)) {
@@ -236,7 +255,42 @@ private fun TrackedRepoCard(
         }
     }
 
+    val secondaryMetaText = remember(
+        abiLabel,
+        repo.lastAssetMatchKind,
+        sizeLabel,
+        assetKind,
+        gh
+    ) {
+        buildAnnotatedString {
+            val parts = mutableListOf<Pair<String, Color>>()
+            if (abiLabel.isNotBlank()) {
+                val abiColor = if (repo.lastAssetMatchKind == ReleaseAssetCompatibility.SPLIT_ABI) {
+                    gh.successFg
+                } else {
+                    gh.inkSecondary
+                }
+                parts.add(abiLabel to abiColor)
+            }
+            if (sizeLabel.isNotBlank()) {
+                val combined = if (assetKind.isNotBlank()) "$sizeLabel $assetKind" else sizeLabel
+                parts.add(combined to gh.inkSecondary)
+            }
+            parts.forEachIndexed { index, (label, color) ->
+                if (index > 0) {
+                    withStyle(SpanStyle(color = gh.inkMuted.copy(alpha = 0.6f))) {
+                        append(" · ")
+                    }
+                }
+                withStyle(SpanStyle(color = color)) {
+                    append(label)
+                }
+            }
+        }
+    }
+
     val cardBorderColor = when {
+        isAssetUnsupported -> gh.warning.copy(alpha = 0.48f)
         hasUpdate -> gh.accent.copy(alpha = 0.55f)
         else -> gh.inkMuted.copy(alpha = 0.30f)
     }
@@ -247,7 +301,20 @@ private fun TrackedRepoCard(
         hasReleaseInfo -> "Download"
         else -> "Check"
     }
-    val primaryEmphasized = hasUpdate || !isUpToDate
+    val primaryEnabled = !isAnyBusy && !isChecking && !isAssetUnsupported
+    val primaryEmphasized = primaryEnabled && (hasUpdate || !isUpToDate)
+    val hintText = when {
+        isAssetUnsupported -> repo.lastAssetHint.ifBlank {
+            if (hasNoAssets) {
+                "No APK or ZIP files attached to this release."
+            } else {
+                "No compatible ABI or universal build found. Tap Files to pick manually."
+            }
+        }
+        repo.lastAssetMatchKind == ReleaseAssetCompatibility.UNIVERSAL && repo.lastAssetHint.isNotBlank() ->
+            repo.lastAssetHint
+        else -> ""
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -276,7 +343,7 @@ private fun TrackedRepoCard(
                 )
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -299,17 +366,66 @@ private fun TrackedRepoCard(
                             isChecking = isChecking,
                             hasUpdate = hasUpdate,
                             isUpToDate = isUpToDate,
-                            hasReleaseInfo = hasReleaseInfo
+                            hasReleaseInfo = hasReleaseInfo,
+                            isAssetUnsupported = isAssetUnsupported,
+                            hasNoAssets = hasNoAssets
                         )
                     }
 
                     Text(
-                        text = metaText,
+                        text = primaryMetaText,
                         style = MonoDetailStyle.copy(
                             fontSize = 11.5.sp,
                             fontWeight = if (hasUpdate) FontWeight.Medium else FontWeight.Normal
                         ),
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    if (secondaryMetaText.text.isNotEmpty()) {
+                        Text(
+                            text = secondaryMetaText,
+                            style = MonoDetailStyle.copy(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (hintText.isNotBlank()) {
+                val isWarningHint = isAssetUnsupported
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isWarningHint) gh.warningTint else gh.surfaceSubtle)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag(
+                            if (isWarningHint) "github_unsupported_hint_${repo.owner}_${repo.repo}"
+                            else "github_abi_hint_${repo.owner}_${repo.repo}"
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isWarningHint) Icons.Filled.WarningAmber else Icons.Outlined.Info,
+                        contentDescription = null,
+                        tint = if (isWarningHint) gh.warning else gh.inkSecondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = hintText,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp
+                        ),
+                        color = if (isWarningHint) gh.warning else gh.inkSecondary,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -332,19 +448,19 @@ private fun TrackedRepoCard(
                 ) {
                     RepoPillButton(
                         text = primaryLabel,
-                        enabled = !isAnyBusy && !isChecking,
+                        enabled = primaryEnabled,
                         textColor = when {
-                            isAnyBusy || isChecking -> gh.inkMuted
+                            !primaryEnabled -> gh.inkMuted.copy(alpha = if (isAssetUnsupported) 0.72f else 1f)
                             primaryEmphasized -> Color.Black
                             else -> gh.inkPrimary
                         },
                         containerColor = when {
-                            isAnyBusy || isChecking -> gh.surfaceSubtle
+                            !primaryEnabled -> gh.surfaceSubtle
                             primaryEmphasized -> gh.accent
                             else -> gh.surfaceSubtle
                         },
                         borderColor = when {
-                            isAnyBusy || isChecking -> gh.border
+                            !primaryEnabled -> gh.borderMuted
                             primaryEmphasized -> Color.Transparent
                             else -> gh.border
                         },
@@ -366,13 +482,23 @@ private fun TrackedRepoCard(
                             testTag = "github_check_repo_${repo.owner}_${repo.repo}"
                         )
                     }
+                    val filesEnabled = !isAnyBusy && canPickFiles
+                    val emphasizeFiles = filesEnabled && isAssetUnsupported
                     RepoPillButton(
                         text = "Files",
-                        enabled = !isAnyBusy,
-                        textColor = if (isAnyBusy) gh.inkMuted else gh.inkSecondary,
-                        containerColor = gh.surfaceSubtle,
-                        borderColor = gh.border,
-                        fontWeight = FontWeight.Medium,
+                        enabled = filesEnabled,
+                        textColor = when {
+                            !filesEnabled -> gh.inkMuted.copy(alpha = 0.72f)
+                            emphasizeFiles -> gh.warning
+                            else -> gh.inkSecondary
+                        },
+                        containerColor = if (emphasizeFiles) gh.warningTint else gh.surfaceSubtle,
+                        borderColor = when {
+                            !filesEnabled -> gh.borderMuted
+                            emphasizeFiles -> gh.warning.copy(alpha = 0.45f)
+                            else -> gh.border
+                        },
+                        fontWeight = if (emphasizeFiles) FontWeight.SemiBold else FontWeight.Medium,
                         horizontalPadding = 10.dp,
                         onClick = onPickFiles,
                         testTag = "github_pick_asset_${repo.owner}_${repo.repo}"
@@ -400,11 +526,15 @@ private fun StatusIndicator(
     isChecking: Boolean,
     hasUpdate: Boolean,
     isUpToDate: Boolean,
-    hasReleaseInfo: Boolean
+    hasReleaseInfo: Boolean,
+    isAssetUnsupported: Boolean,
+    hasNoAssets: Boolean
 ) {
     val gh = LocalGitHubColors.current
     val (dotColor, label, textColor) = when {
         isChecking -> Triple(gh.accentBright, "Checking…", gh.accentBright)
+        hasNoAssets -> Triple(gh.warning, "No files", gh.warning)
+        isAssetUnsupported -> Triple(gh.warning, "Unsupported", gh.warning)
         hasUpdate -> Triple(gh.accentBright, "Update available", gh.accentBright)
         isUpToDate -> Triple(gh.successFg.copy(alpha = 0.7f), "Up to date", gh.inkMuted)
         hasReleaseInfo -> return
@@ -424,7 +554,7 @@ private fun StatusIndicator(
         Text(
             text = label,
             fontSize = 11.sp,
-            fontWeight = if (hasUpdate) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (hasUpdate || isAssetUnsupported) FontWeight.SemiBold else FontWeight.Normal,
             color = textColor,
             maxLines = 1,
             softWrap = false
@@ -517,12 +647,22 @@ private fun formatRelativeTime(epochMillis: Long): String {
 @Composable
 internal fun GitHubAssetPickerDialog(
     release: GitHubLatestRelease,
+    resolution: GitHubAssetResolution? = null,
+    deviceAbis: List<String> = emptyList(),
     exploreEntries: List<LocalArchiveEntry> = emptyList(),
     onSelectAsset: (GitHubReleaseAsset) -> Unit,
     onDismiss: () -> Unit
 ) {
     val gh = LocalGitHubColors.current
     val context = LocalContext.current
+    val effectiveAbis = remember(deviceAbis) {
+        deviceAbis.ifEmpty { Build.SUPPORTED_ABIS?.toList().orEmpty() }
+    }
+    val effectiveResolution = remember(release, resolution, effectiveAbis) {
+        resolution ?: GitHubReleaseClient.resolvePreferredAsset(release, effectiveAbis)
+    }
+    val isUnsupportedRelease = !effectiveResolution.isSupported
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = gh.surfaceOverlay,
@@ -540,9 +680,9 @@ internal fun GitHubAssetPickerDialog(
                 if (release.tagName.isNotBlank()) {
                     GitHubPillBadge(
                         text = release.tagName,
-                        textColor = gh.successFg,
-                        containerColor = gh.successTint,
-                        borderColor = gh.success.copy(alpha = 0.35f)
+                        textColor = if (isUnsupportedRelease) gh.warning else gh.successFg,
+                        containerColor = if (isUnsupportedRelease) gh.warningTint else gh.successTint,
+                        borderColor = (if (isUnsupportedRelease) gh.warning else gh.success).copy(alpha = 0.35f)
                     )
                 }
             }
@@ -551,24 +691,99 @@ internal fun GitHubAssetPickerDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 320.dp)
+                    .heightIn(max = 360.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (isUnsupportedRelease) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(gh.warningTint)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .testTag("github_picker_unsupported_banner"),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.WarningAmber,
+                            contentDescription = null,
+                            tint = gh.warning,
+                            modifier = Modifier
+                                .padding(top = 1.dp)
+                                .size(16.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "No matching ABI or universal build",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = gh.warning
+                            )
+                            Text(
+                                text = "Pick a file below if you still want to try installing it, or tap Not now.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 15.sp),
+                                color = gh.inkSecondary
+                            )
+                        }
+                    }
+                } else if (effectiveResolution.usedUniversalFallback && effectiveResolution.hintMessage.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(gh.surfaceSubtle)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = null,
+                            tint = gh.inkSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = effectiveResolution.hintMessage,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                            color = gh.inkSecondary
+                        )
+                    }
+                }
+
                 Text(
-                    text = "Select a release file to download:",
+                    text = if (isUnsupportedRelease) {
+                        "Available release files:"
+                    } else {
+                        "Select a release file to download:"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = gh.inkMuted
                 )
+
                 release.assets.forEach { asset ->
+                    val classification = remember(asset, effectiveAbis) {
+                        GitHubReleaseClient.classifyAsset(asset, effectiveAbis)
+                    }
+                    val isRecommended = effectiveResolution.preferredAsset?.downloadUrl == asset.downloadUrl
+                    val rowBorderColor = when {
+                        isRecommended && classification.category == AssetAbiCategory.SPLIT_ABI_MATCH ->
+                            gh.success.copy(alpha = 0.45f)
+                        isRecommended ->
+                            gh.accent.copy(alpha = 0.4f)
+                        classification.category == AssetAbiCategory.INCOMPATIBLE_ABI ->
+                            gh.warning.copy(alpha = 0.28f)
+                        else -> gh.border
+                    }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = gh.surfaceCard,
-                        border = BorderStroke(0.75.dp, gh.border),
+                        border = BorderStroke(0.75.dp, rowBorderColor),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .clickable { onSelectAsset(asset) }
+                            .testTag("github_asset_option_${asset.name}")
                     ) {
                         val matchedAssetEntry = if (asset.isApk) {
                             remember(asset.name, exploreEntries) {
@@ -604,7 +819,7 @@ internal fun GitHubAssetPickerDialog(
                                     size = 30.dp,
                                     cornerRadius = 8.dp,
                                     fallbackIconSize = 18.dp,
-                                    fallbackTint = gh.accentBright
+                                    fallbackTint = if (classification.isSupported) gh.accentBright else gh.warning
                                 )
                             } else {
                                 Box(
@@ -619,7 +834,10 @@ internal fun GitHubAssetPickerDialog(
                                     )
                                 }
                             }
-                            Column(modifier = Modifier.weight(1f)) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
                                 Text(
                                     text = asset.name,
                                     style = MonoDetailStyle.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
@@ -627,11 +845,50 @@ internal fun GitHubAssetPickerDialog(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Text(
-                                    text = Formatter.formatShortFileSize(context, asset.sizeBytes),
-                                    style = MonoDetailStyle.copy(fontSize = 11.sp),
-                                    color = gh.inkMuted
-                                )
+                                val abiBadgeText = when (classification.category) {
+                                    AssetAbiCategory.INCOMPATIBLE_ABI ->
+                                        "${classification.abiBadgeLabel} · Not supported"
+                                    else -> classification.abiBadgeLabel
+                                }
+                                if (classification.category == AssetAbiCategory.INCOMPATIBLE_ABI) {
+                                    Text(
+                                        text = Formatter.formatShortFileSize(context, asset.sizeBytes),
+                                        style = MonoDetailStyle.copy(fontSize = 11.sp),
+                                        color = gh.inkMuted
+                                    )
+                                    if (abiBadgeText.isNotBlank()) {
+                                        GitHubPillBadge(
+                                            text = abiBadgeText,
+                                            textColor = gh.warning,
+                                            containerColor = gh.warningTint,
+                                            borderColor = gh.warning.copy(alpha = 0.35f)
+                                        )
+                                    }
+                                } else {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = Formatter.formatShortFileSize(context, asset.sizeBytes),
+                                            style = MonoDetailStyle.copy(fontSize = 11.sp),
+                                            color = gh.inkMuted
+                                        )
+                                        if (abiBadgeText.isNotBlank()) {
+                                            val (badgeColor, badgeBg) = when (classification.category) {
+                                                AssetAbiCategory.SPLIT_ABI_MATCH -> gh.successFg to gh.successTint
+                                                AssetAbiCategory.UNIVERSAL_EXPLICIT -> gh.accentBright to gh.accentTint
+                                                else -> gh.inkSecondary to gh.surfaceSubtle
+                                            }
+                                            GitHubPillBadge(
+                                                text = abiBadgeText,
+                                                textColor = badgeColor,
+                                                containerColor = badgeBg,
+                                                borderColor = badgeColor.copy(alpha = 0.35f)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                             GitHubPillBadge(
                                 text = if (asset.isApk) "APK" else "ZIP",
@@ -646,8 +903,14 @@ internal fun GitHubAssetPickerDialog(
         },
         confirmButton = {},
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = gh.inkSecondary)
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("github_asset_picker_dismiss")
+            ) {
+                Text(
+                    text = if (isUnsupportedRelease) "Not now" else "Cancel",
+                    color = gh.inkSecondary
+                )
             }
         }
     )

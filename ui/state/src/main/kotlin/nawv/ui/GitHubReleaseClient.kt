@@ -13,7 +13,47 @@ import kotlinx.coroutines.withContext
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.GitHubRepoRef
+import nawv.data.model.ReleaseAssetCompatibility
 import org.json.JSONObject
+
+enum class AssetAbiCategory {
+    SPLIT_ABI_MATCH,
+    UNIVERSAL_EXPLICIT,
+    UNIVERSAL_UNTAGGED,
+    INCOMPATIBLE_ABI
+}
+
+data class GitHubAssetClassification(
+    val asset: GitHubReleaseAsset,
+    val category: AssetAbiCategory,
+    val detectedAbis: Set<String>,
+    val matchedAbi: String = "",
+    val matchedAbiIndex: Int = Int.MAX_VALUE
+) {
+    val isSupported: Boolean
+        get() = category != AssetAbiCategory.INCOMPATIBLE_ABI
+
+    val abiBadgeLabel: String
+        get() = when (category) {
+            AssetAbiCategory.SPLIT_ABI_MATCH -> matchedAbi.ifBlank { detectedAbis.firstOrNull().orEmpty() }
+            AssetAbiCategory.UNIVERSAL_EXPLICIT -> "Universal"
+            AssetAbiCategory.UNIVERSAL_UNTAGGED -> ""
+            AssetAbiCategory.INCOMPATIBLE_ABI -> detectedAbis.joinToString(" / ")
+        }
+}
+
+data class GitHubAssetResolution(
+    val preferredAsset: GitHubReleaseAsset?,
+    val matchKind: ReleaseAssetCompatibility,
+    val matchedAbi: String = "",
+    val usedUniversalFallback: Boolean = false,
+    val hintMessage: String = ""
+) {
+    val isSupported: Boolean
+        get() = preferredAsset != null &&
+            (matchKind == ReleaseAssetCompatibility.SPLIT_ABI ||
+                matchKind == ReleaseAssetCompatibility.UNIVERSAL)
+}
 
 data class GitHubImportUiState(
     val isFetchingRelease: Boolean = false,
@@ -21,6 +61,8 @@ data class GitHubImportUiState(
     val checkingRepoKey: String? = null,
     val activeRepoKey: String? = null,
     val latestRelease: GitHubLatestRelease? = null,
+    val latestResolution: GitHubAssetResolution? = null,
+    val deviceAbis: List<String> = emptyList(),
     val errorMessage: String? = null
 )
 
@@ -31,12 +73,7 @@ object GitHubReleaseClient {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 20_000
 
-    private val KNOWN_ABIS = listOf(
-        "arm64-v8a",
-        "armeabi-v7a",
-        "x86_64",
-        "x86"
-    )
+    private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
 
     suspend fun fetchLatestRelease(ref: GitHubRepoRef): GitHubLatestRelease =
         withContext(Dispatchers.IO) {
@@ -193,38 +230,245 @@ object GitHubReleaseClient {
             host.endsWith(".githubusercontent.com")
     }
 
+    fun normalizeDeviceAbis(supportedAbis: List<String>): List<String> =
+        supportedAbis.mapNotNull { raw ->
+            when (val lower = raw.trim().lowercase()) {
+                "arm64-v8a", "arm64", "aarch64" -> "arm64-v8a"
+                "armeabi-v7a", "armeabi", "armv7a", "armv7" -> "armeabi-v7a"
+                "x86_64", "x86-64", "amd64" -> "x86_64"
+                "x86", "i686", "i386" -> "x86"
+                "" -> null
+                else -> lower
+            }
+        }.distinct()
+
+    fun detectAssetAbis(assetName: String): Set<String> {
+        val tokens = assetName.lowercase()
+            .split(NON_ALNUM_REGEX)
+            .filter { it.isNotEmpty() }
+        val tokenSet = tokens.toSet()
+        val abis = linkedSetOf<String>()
+
+        if ("arm64" in tokenSet ||
+            "arm64v8a" in tokenSet ||
+            "aarch64" in tokenSet ||
+            "v8a" in tokenSet ||
+            hasAdjacentTokens(tokens, "arm", "64")
+        ) {
+            abis.add("arm64-v8a")
+        }
+
+        if ("armeabi" in tokenSet ||
+            "armeabiv7a" in tokenSet ||
+            "armv7a" in tokenSet ||
+            "armv7" in tokenSet ||
+            "arm32" in tokenSet ||
+            hasAdjacentTokens(tokens, "arm", "v7a") ||
+            hasAdjacentTokens(tokens, "arm", "v7") ||
+            ("v7a" in tokenSet && "arm64" !in tokenSet)
+        ) {
+            abis.add("armeabi-v7a")
+        }
+
+        if (hasAdjacentTokens(tokens, "x86", "64") || "x8664" in tokenSet || "amd64" in tokenSet) {
+            abis.add("x86_64")
+        }
+
+        val hasStandaloneX86 = tokens.indices.any { idx ->
+            val tok = tokens[idx]
+            tok == "i686" || tok == "i386" ||
+                (tok == "x86" && tokens.getOrNull(idx + 1) != "64")
+        }
+        if (hasStandaloneX86) {
+            abis.add("x86")
+        }
+
+        if ("arm" in tokenSet && "arm64-v8a" !in abis && "armeabi-v7a" !in abis) {
+            abis.add("armeabi-v7a")
+        }
+
+        if ("mips64" in tokenSet) abis.add("mips64")
+        else if ("mips" in tokenSet) abis.add("mips")
+        if ("riscv64" in tokenSet) abis.add("riscv64")
+
+        return abis
+    }
+
+    fun isExplicitUniversalAsset(assetName: String): Boolean {
+        val tokens = assetName.lowercase()
+            .split(NON_ALNUM_REGEX)
+            .filter { it.isNotEmpty() }
+        val tokenSet = tokens.toSet()
+        return "universal" in tokenSet ||
+            "fat" in tokenSet ||
+            "allabi" in tokenSet ||
+            "allarch" in tokenSet ||
+            "multiabi" in tokenSet ||
+            "noarch" in tokenSet ||
+            hasAdjacentTokens(tokens, "all", "abi") ||
+            hasAdjacentTokens(tokens, "all", "abis") ||
+            hasAdjacentTokens(tokens, "all", "arch") ||
+            hasAdjacentTokens(tokens, "multi", "abi") ||
+            hasAdjacentTokens(tokens, "multi", "arch")
+    }
+
+    fun classifyAsset(
+        asset: GitHubReleaseAsset,
+        supportedAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    ): GitHubAssetClassification {
+        val normalizedDeviceAbis = normalizeDeviceAbis(supportedAbis)
+        val explicitUniversal = isExplicitUniversalAsset(asset.name)
+        val detectedAbis = detectAssetAbis(asset.name)
+        return when {
+            explicitUniversal -> GitHubAssetClassification(
+                asset = asset,
+                category = AssetAbiCategory.UNIVERSAL_EXPLICIT,
+                detectedAbis = detectedAbis
+            )
+            detectedAbis.isEmpty() -> GitHubAssetClassification(
+                asset = asset,
+                category = AssetAbiCategory.UNIVERSAL_UNTAGGED,
+                detectedAbis = emptySet()
+            )
+            else -> {
+                val matchedIdx = normalizedDeviceAbis.indexOfFirst { it in detectedAbis }
+                if (matchedIdx >= 0) {
+                    GitHubAssetClassification(
+                        asset = asset,
+                        category = AssetAbiCategory.SPLIT_ABI_MATCH,
+                        detectedAbis = detectedAbis,
+                        matchedAbi = normalizedDeviceAbis[matchedIdx],
+                        matchedAbiIndex = matchedIdx
+                    )
+                } else {
+                    GitHubAssetClassification(
+                        asset = asset,
+                        category = AssetAbiCategory.INCOMPATIBLE_ABI,
+                        detectedAbis = detectedAbis
+                    )
+                }
+            }
+        }
+    }
+
     fun sortAssetsForDevice(
         assets: List<GitHubReleaseAsset>,
         supportedAbis: List<String>
     ): List<GitHubReleaseAsset> {
-        val normalizedAbis = supportedAbis.map { it.lowercase() }
+        val normalizedAbis = normalizeDeviceAbis(supportedAbis)
         return assets.sortedByDescending { asset ->
-            scoreAsset(asset, normalizedAbis)
+            scoreAsset(classifyAsset(asset, normalizedAbis))
         }
+    }
+
+    /**
+     * Resolves the best compatible asset for this device:
+     * 1. Matching split ABI variant (preferring APKs over ZIPs, ordered by device ABI priority).
+     * 2. Universal fallback (explicitly universal first, then untagged APK/ZIP).
+     * 3. Otherwise returns [ReleaseAssetCompatibility.UNSUPPORTED] with no preferred asset and a user hint.
+     */
+    fun resolvePreferredAsset(
+        release: GitHubLatestRelease,
+        supportedAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    ): GitHubAssetResolution {
+        if (release.assets.isEmpty()) {
+            return GitHubAssetResolution(
+                preferredAsset = null,
+                matchKind = ReleaseAssetCompatibility.NO_ASSETS,
+                hintMessage = "No APK or ZIP files attached to this release."
+            )
+        }
+
+        val normalizedDeviceAbis = normalizeDeviceAbis(supportedAbis)
+        val classifications = release.assets.map { classifyAsset(it, normalizedDeviceAbis) }
+        val apkPool = classifications.filter { it.asset.isApk }
+        val candidatePool = if (apkPool.isNotEmpty()) apkPool else classifications
+        val hasSplitVariants = candidatePool.any { it.detectedAbis.isNotEmpty() }
+
+        // 1. Auto-detect split ABI variant matching device
+        val splitMatch = candidatePool
+            .filter { it.category == AssetAbiCategory.SPLIT_ABI_MATCH }
+            .maxByOrNull { scoreAsset(it) }
+        if (splitMatch != null) {
+            return GitHubAssetResolution(
+                preferredAsset = splitMatch.asset,
+                matchKind = ReleaseAssetCompatibility.SPLIT_ABI,
+                matchedAbi = splitMatch.matchedAbi
+            )
+        }
+
+        // 2. Fallback to universal (explicit universal first, then untagged)
+        val universalMatch = candidatePool
+            .filter {
+                it.category == AssetAbiCategory.UNIVERSAL_EXPLICIT ||
+                    it.category == AssetAbiCategory.UNIVERSAL_UNTAGGED
+            }
+            .maxByOrNull { scoreAsset(it) }
+        if (universalMatch != null) {
+            val primaryAbi = normalizedDeviceAbis.firstOrNull().orEmpty()
+            val hint = if (hasSplitVariants && primaryAbi.isNotBlank()) {
+                "No $primaryAbi split build found — using universal."
+            } else {
+                ""
+            }
+            return GitHubAssetResolution(
+                preferredAsset = universalMatch.asset,
+                matchKind = ReleaseAssetCompatibility.UNIVERSAL,
+                matchedAbi = "universal",
+                usedUniversalFallback = hasSplitVariants,
+                hintMessage = hint
+            )
+        }
+
+        // 3. Neither split ABI nor universal is available
+        val primaryAbi = normalizedDeviceAbis.firstOrNull()
+        val availableAbis = candidatePool
+            .flatMap { it.detectedAbis }
+            .distinct()
+        val hint = buildString {
+            if (primaryAbi != null) {
+                append("No $primaryAbi or universal build")
+            } else {
+                append("No compatible or universal build")
+            }
+            if (availableAbis.isNotEmpty()) {
+                append(" (available: ${availableAbis.joinToString(", ")})")
+            }
+            append(". Tap Files to pick manually.")
+        }
+        return GitHubAssetResolution(
+            preferredAsset = null,
+            matchKind = ReleaseAssetCompatibility.UNSUPPORTED,
+            hintMessage = hint
+        )
     }
 
     fun choosePreferredAsset(
         release: GitHubLatestRelease,
         supportedAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
-    ): GitHubReleaseAsset? = sortAssetsForDevice(release.assets, supportedAbis).firstOrNull()
+    ): GitHubReleaseAsset? = resolvePreferredAsset(release, supportedAbis).preferredAsset
 
-    private fun scoreAsset(asset: GitHubReleaseAsset, normalizedAbis: List<String>): Int {
+    private fun hasAdjacentTokens(tokens: List<String>, first: String, second: String): Boolean {
+        for (i in 0 until tokens.size - 1) {
+            if (tokens[i] == first && tokens[i + 1] == second) return true
+        }
+        return false
+    }
+
+    private fun scoreAsset(classification: GitHubAssetClassification): Int {
+        val asset = classification.asset
         val lower = asset.name.lowercase()
         var score = 0
-        if (asset.isApk) score += 1000
-        else if (asset.isZip) score += 200
 
-        if (lower.contains("universal") || lower.contains("fat") || lower.contains("all-abi")) {
-            score += 250
-        }
+        if (asset.isApk) score += 10_000
+        else if (asset.isZip) score += 1_000
 
-        val matchingAbiIndex = normalizedAbis.indexOfFirst { abi -> lower.contains(abi) }
-        val mentionsKnownAbi = KNOWN_ABIS.any { abi -> lower.contains(abi) }
-        when {
-            matchingAbiIndex == 0 -> score += 300
-            matchingAbiIndex > 0 -> score += (200 - matchingAbiIndex * 20).coerceAtLeast(100)
-            !mentionsKnownAbi -> score += 180
-            else -> score -= 200
+        score += when (classification.category) {
+            AssetAbiCategory.SPLIT_ABI_MATCH ->
+                (5_000 - classification.matchedAbiIndex * 100).coerceAtLeast(3_000)
+            AssetAbiCategory.UNIVERSAL_EXPLICIT -> 2_500
+            AssetAbiCategory.UNIVERSAL_UNTAGGED -> 2_000
+            AssetAbiCategory.INCOMPATIBLE_ABI -> 500
         }
 
         if (lower.contains("release")) score += 40

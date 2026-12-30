@@ -75,6 +75,21 @@ data class GitHubLatestRelease(
     val fullName: String get() = "$owner/$repo"
 }
 
+enum class ReleaseAssetCompatibility {
+    UNKNOWN,
+    SPLIT_ABI,
+    UNIVERSAL,
+    UNSUPPORTED,
+    NO_ASSETS;
+
+    companion object {
+        fun fromName(raw: String?): ReleaseAssetCompatibility {
+            val trimmed = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.name.equals(trimmed, ignoreCase = true) } ?: UNKNOWN
+        }
+    }
+}
+
 data class SavedGitHubRepo(
     val owner: String,
     val repo: String,
@@ -84,7 +99,11 @@ data class SavedGitHubRepo(
     val lastPublishedAt: String = "",
     val addedAtMillis: Long = 0L,
     val lastCheckedAtMillis: Long = 0L,
-    val downloadedTagName: String = ""
+    val downloadedTagName: String = "",
+    val lastAssetMatchKind: ReleaseAssetCompatibility = ReleaseAssetCompatibility.UNKNOWN,
+    val lastAssetAbi: String = "",
+    val lastReleaseAssetCount: Int = 0,
+    val lastAssetHint: String = ""
 ) {
     val fullName: String get() = "$owner/$repo"
     val storageKey: String get() = "${owner.lowercase()}/${repo.lowercase()}"
@@ -96,6 +115,12 @@ data class SavedGitHubRepo(
         get() = downloadedTagName.isNotBlank() &&
             lastTagName.isNotBlank() &&
             downloadedTagName.equals(lastTagName, ignoreCase = true)
+    val isAssetUnsupported: Boolean
+        get() = lastTagName.isNotBlank() &&
+            (lastAssetMatchKind == ReleaseAssetCompatibility.UNSUPPORTED ||
+                lastAssetMatchKind == ReleaseAssetCompatibility.NO_ASSETS)
+    val canPickAssetsManually: Boolean
+        get() = lastAssetMatchKind != ReleaseAssetCompatibility.NO_ASSETS
 
     fun encode(): String {
         // Tab-delimited, sanitized so values cannot inject separators or newlines.
@@ -109,7 +134,11 @@ data class SavedGitHubRepo(
             clean(lastPublishedAt),
             addedAtMillis.coerceAtLeast(0L).toString(),
             lastCheckedAtMillis.coerceAtLeast(0L).toString(),
-            clean(downloadedTagName)
+            clean(downloadedTagName),
+            lastAssetMatchKind.name,
+            clean(lastAssetAbi),
+            lastReleaseAssetCount.coerceAtLeast(0).toString(),
+            clean(lastAssetHint)
         ).joinToString("\t")
     }
 
@@ -133,7 +162,10 @@ data class SavedGitHubRepo(
                     lastPublishedAt = formatIsoUtc(nowMillis - 2 * hour),
                     addedAtMillis = nowMillis - 30 * day,
                     lastCheckedAtMillis = nowMillis - 12 * 60_000L,
-                    downloadedTagName = "v1.3.2"
+                    downloadedTagName = "v1.3.2",
+                    lastAssetMatchKind = ReleaseAssetCompatibility.SPLIT_ABI,
+                    lastAssetAbi = "arm64-v8a",
+                    lastReleaseAssetCount = 3
                 ),
                 SavedGitHubRepo(
                     owner = "ImranR98",
@@ -144,7 +176,10 @@ data class SavedGitHubRepo(
                     lastPublishedAt = formatIsoUtc(nowMillis - 6 * hour),
                     addedAtMillis = nowMillis - 21 * day,
                     lastCheckedAtMillis = nowMillis - 35 * 60_000L,
-                    downloadedTagName = "v1.1.38"
+                    downloadedTagName = "v1.1.38",
+                    lastAssetMatchKind = ReleaseAssetCompatibility.UNIVERSAL,
+                    lastAssetAbi = "universal",
+                    lastReleaseAssetCount = 2
                 ),
                 SavedGitHubRepo(
                     owner = "ReVanced",
@@ -155,7 +190,10 @@ data class SavedGitHubRepo(
                     lastPublishedAt = formatIsoUtc(nowMillis - 5 * day),
                     addedAtMillis = nowMillis - 14 * day,
                     lastCheckedAtMillis = nowMillis - 2 * hour,
-                    downloadedTagName = "v1.23.1"
+                    downloadedTagName = "v1.23.1",
+                    lastAssetMatchKind = ReleaseAssetCompatibility.UNIVERSAL,
+                    lastAssetAbi = "universal",
+                    lastReleaseAssetCount = 1
                 ),
                 SavedGitHubRepo(
                     owner = "localsend",
@@ -166,7 +204,10 @@ data class SavedGitHubRepo(
                     lastPublishedAt = formatIsoUtc(nowMillis - 1 * day),
                     addedAtMillis = nowMillis - 10 * day,
                     lastCheckedAtMillis = nowMillis - 48 * 60_000L,
-                    downloadedTagName = ""
+                    downloadedTagName = "",
+                    lastAssetMatchKind = ReleaseAssetCompatibility.SPLIT_ABI,
+                    lastAssetAbi = "arm64-v8a",
+                    lastReleaseAssetCount = 4
                 ),
                 SavedGitHubRepo(
                     owner = "termux",
@@ -177,7 +218,10 @@ data class SavedGitHubRepo(
                     lastPublishedAt = formatIsoUtc(nowMillis - 12 * day),
                     addedAtMillis = nowMillis - 8 * day,
                     lastCheckedAtMillis = nowMillis - 4 * hour,
-                    downloadedTagName = "v0.118.1"
+                    downloadedTagName = "v0.118.1",
+                    lastAssetMatchKind = ReleaseAssetCompatibility.SPLIT_ABI,
+                    lastAssetAbi = "arm64-v8a",
+                    lastReleaseAssetCount = 4
                 ),
                 SavedGitHubRepo(
                     owner = "GrapheneOS",
@@ -212,7 +256,11 @@ data class SavedGitHubRepo(
                 lastPublishedAt = parts.getOrNull(5).orEmpty(),
                 addedAtMillis = parts.getOrNull(6)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
                 lastCheckedAtMillis = parts.getOrNull(7)?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
-                downloadedTagName = parts.getOrNull(8).orEmpty()
+                downloadedTagName = parts.getOrNull(8).orEmpty(),
+                lastAssetMatchKind = ReleaseAssetCompatibility.fromName(parts.getOrNull(9)),
+                lastAssetAbi = parts.getOrNull(10).orEmpty(),
+                lastReleaseAssetCount = parts.getOrNull(11)?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                lastAssetHint = parts.getOrNull(12).orEmpty()
             )
         }
     }

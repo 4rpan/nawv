@@ -19,6 +19,7 @@ import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.GitHubRepoRef
 import nawv.data.model.NawvHomeTab
+import nawv.data.model.ReleaseAssetCompatibility
 import nawv.data.model.SavedGitHubRepo
 import nawv.installer.AndroidPackageController
 import nawv.installer.ApkInstallManager
@@ -106,7 +107,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _prefilledImportUrl = MutableStateFlow<String?>(null)
     val prefilledImportUrl: StateFlow<String?> = _prefilledImportUrl.asStateFlow()
 
-    private val _gitHubImportState = MutableStateFlow(GitHubImportUiState())
+    private val _gitHubImportState = MutableStateFlow(
+        GitHubImportUiState(deviceAbis = Build.SUPPORTED_ABIS?.toList().orEmpty())
+    )
     val gitHubImportState: StateFlow<GitHubImportUiState> = _gitHubImportState.asStateFlow()
     private var activeGitHubFetchJob: Job? = null
     private var hasCheckedTrackedReposOnImportOpen = false
@@ -493,7 +496,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissGitHubAssetPicker() {
-        _gitHubImportState.update { it.copy(latestRelease = null) }
+        _gitHubImportState.update { it.copy(latestRelease = null, latestResolution = null) }
     }
 
     fun clearGitHubImportError() {
@@ -548,6 +551,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     supportedAbis = _uiState.value.deviceAbis
                 ).onSuccess { updated ->
                     val msg = when {
+                        updated.lastAssetMatchKind == ReleaseAssetCompatibility.UNSUPPORTED ->
+                            "${updated.repo} ${updated.lastTagName}: no compatible ABI or universal build"
+                        updated.lastAssetMatchKind == ReleaseAssetCompatibility.NO_ASSETS ->
+                            "${updated.repo} ${updated.lastTagName}: no APK or ZIP files"
                         updated.hasUpdateAvailable -> "Update available: ${updated.repo} ${updated.lastTagName}"
                         updated.isUpToDate -> "${updated.repo} is up to date (${updated.lastTagName})"
                         updated.lastTagName.isNotBlank() -> "${updated.repo} latest: ${updated.lastTagName}"
@@ -596,7 +603,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadGitHubAsset(release: GitHubLatestRelease, asset: GitHubReleaseAsset) {
-        _gitHubImportState.update { it.copy(latestRelease = null, errorMessage = null) }
+        val deviceAbis = _uiState.value.deviceAbis
+        val resolution = GitHubReleaseClient.resolvePreferredAsset(release, deviceAbis)
+        val classification = GitHubReleaseClient.classifyAsset(asset, deviceAbis)
+        val now = System.currentTimeMillis()
+        _gitHubImportState.update {
+            it.copy(
+                latestRelease = null,
+                latestResolution = null,
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             settingsStore.upsertSavedGitHubRepo(
                 SavedGitHubRepo(
@@ -606,7 +623,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastAssetName = asset.name,
                     lastAssetSizeBytes = asset.sizeBytes,
                     lastPublishedAt = release.publishedAt,
-                    addedAtMillis = System.currentTimeMillis()
+                    addedAtMillis = now,
+                    lastCheckedAtMillis = now,
+                    lastAssetMatchKind = resolution.matchKind,
+                    lastAssetAbi = if (resolution.isSupported) {
+                        classification.abiBadgeLabel.ifBlank { resolution.matchedAbi }
+                    } else {
+                        resolution.matchedAbi
+                    },
+                    lastReleaseAssetCount = release.assets.size,
+                    lastAssetHint = resolution.hintMessage
                 )
             )
         }
@@ -640,11 +666,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showPickerOnly: Boolean,
         onError: (String) -> Unit
     ) {
+        val deviceAbis = _uiState.value.deviceAbis
         activeGitHubFetchJob?.cancel()
         _gitHubImportState.value = GitHubImportUiState(
             isFetchingRelease = true,
             activeRepoKey = ref.storageKey,
             latestRelease = null,
+            latestResolution = null,
+            deviceAbis = deviceAbis,
             errorMessage = null
         )
 
@@ -652,10 +681,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = runCatching { GitHubReleaseClient.fetchLatestRelease(ref) }
             activeGitHubFetchJob = null
             result.onSuccess { release ->
-                val preferred = GitHubReleaseClient.choosePreferredAsset(
+                val resolution = GitHubReleaseClient.resolvePreferredAsset(
                     release = release,
-                    supportedAbis = _uiState.value.deviceAbis
+                    supportedAbis = deviceAbis
                 )
+                val preferred = resolution.preferredAsset
                 val now = System.currentTimeMillis()
                 settingsStore.upsertSavedGitHubRepo(
                     SavedGitHubRepo(
@@ -666,27 +696,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         lastAssetSizeBytes = preferred?.sizeBytes ?: 0L,
                         lastPublishedAt = release.publishedAt,
                         addedAtMillis = now,
-                        lastCheckedAtMillis = now
+                        lastCheckedAtMillis = now,
+                        lastAssetMatchKind = resolution.matchKind,
+                        lastAssetAbi = resolution.matchedAbi,
+                        lastReleaseAssetCount = release.assets.size,
+                        lastAssetHint = resolution.hintMessage
                     )
                 )
 
                 if (release.assets.isEmpty()) {
                     val msg = "${release.fullName} ${release.tagName} has no APK or ZIP assets."
-                    _gitHubImportState.value = GitHubImportUiState(errorMessage = msg)
+                    _gitHubImportState.value = GitHubImportUiState(
+                        deviceAbis = deviceAbis,
+                        errorMessage = msg
+                    )
                     onError(msg)
                     showToast(msg)
                     return@onSuccess
                 }
 
-                if (showPickerOnly && release.assets.size > 1) {
-                    _gitHubImportState.value = GitHubImportUiState(latestRelease = release)
+                // Always open picker when explicitly requested (if multiple assets OR unsupported so user sees the warning & chooses).
+                if (showPickerOnly && (release.assets.size > 1 || !resolution.isSupported)) {
+                    _gitHubImportState.value = GitHubImportUiState(
+                        latestRelease = release,
+                        latestResolution = resolution,
+                        deviceAbis = deviceAbis
+                    )
                     return@onSuccess
                 }
 
-                val target = preferred ?: release.assets.first()
-                _gitHubImportState.value = GitHubImportUiState()
+                // If neither a matching split ABI nor universal asset is available, never auto-download.
+                // Let the user explicitly pick an asset or cancel.
+                if (preferred == null || !resolution.isSupported) {
+                    _gitHubImportState.value = GitHubImportUiState(
+                        latestRelease = release,
+                        latestResolution = resolution,
+                        deviceAbis = deviceAbis
+                    )
+                    showToast(resolution.hintMessage.ifBlank { "No compatible ABI or universal asset found." })
+                    return@onSuccess
+                }
+
+                val target = preferred
+                _gitHubImportState.value = GitHubImportUiState(deviceAbis = deviceAbis)
                 val tagLabel = release.tagName.ifBlank { "latest" }
-                showToast("Fetching ${release.fullName} $tagLabel (${target.name})")
+                val fetchMsg = when {
+                    resolution.matchKind == ReleaseAssetCompatibility.SPLIT_ABI &&
+                        resolution.matchedAbi.isNotBlank() ->
+                        "Fetching ${release.fullName} $tagLabel (${resolution.matchedAbi})"
+                    resolution.usedUniversalFallback ->
+                        "No ${deviceAbis.firstOrNull().orEmpty()} split — using universal (${target.name})"
+                    else ->
+                        "Fetching ${release.fullName} $tagLabel (${target.name})"
+                }
+                showToast(fetchMsg)
                 _prefilledImportUrl.value = target.downloadUrl
                 downloadFromUrl(
                     rawUrl = target.downloadUrl,
@@ -707,7 +770,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 if (err is CancellationException) return@onFailure
                 val msg = err.message ?: "Failed to fetch latest release from GitHub."
-                _gitHubImportState.value = GitHubImportUiState(errorMessage = msg)
+                _gitHubImportState.value = GitHubImportUiState(
+                    deviceAbis = deviceAbis,
+                    errorMessage = msg
+                )
                 onError(msg)
                 showToast(msg)
             }

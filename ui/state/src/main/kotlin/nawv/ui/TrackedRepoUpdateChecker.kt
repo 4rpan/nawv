@@ -41,16 +41,21 @@ object TrackedRepoUpdateChecker {
                     semaphore.withPermit {
                         try {
                             val release = GitHubReleaseClient.fetchLatestRelease(ref)
-                            val preferred = GitHubReleaseClient.choosePreferredAsset(
+                            val resolution = GitHubReleaseClient.resolvePreferredAsset(
                                 release = release,
                                 supportedAbis = supportedAbis
                             )
+                            val preferred = resolution.preferredAsset
                             saved.copy(
                                 lastTagName = release.tagName.ifBlank { saved.lastTagName },
-                                lastAssetName = preferred?.name ?: saved.lastAssetName,
-                                lastAssetSizeBytes = preferred?.sizeBytes ?: saved.lastAssetSizeBytes,
+                                lastAssetName = preferred?.name.orEmpty(),
+                                lastAssetSizeBytes = preferred?.sizeBytes ?: 0L,
                                 lastPublishedAt = release.publishedAt.ifBlank { saved.lastPublishedAt },
-                                lastCheckedAtMillis = now
+                                lastCheckedAtMillis = now,
+                                lastAssetMatchKind = resolution.matchKind,
+                                lastAssetAbi = resolution.matchedAbi,
+                                lastReleaseAssetCount = release.assets.size,
+                                lastAssetHint = resolution.hintMessage
                             )
                         } catch (e: CancellationException) {
                             throw e
@@ -77,16 +82,21 @@ object TrackedRepoUpdateChecker {
             val ref = GitHubRepoRef.create(saved.owner, saved.repo)
                 ?: throw IllegalArgumentException("Invalid repository reference.")
             val release = GitHubReleaseClient.fetchLatestRelease(ref)
-            val preferred = GitHubReleaseClient.choosePreferredAsset(
+            val resolution = GitHubReleaseClient.resolvePreferredAsset(
                 release = release,
                 supportedAbis = supportedAbis
             )
+            val preferred = resolution.preferredAsset
             val updated = saved.copy(
                 lastTagName = release.tagName.ifBlank { saved.lastTagName },
-                lastAssetName = preferred?.name ?: saved.lastAssetName,
-                lastAssetSizeBytes = preferred?.sizeBytes ?: saved.lastAssetSizeBytes,
+                lastAssetName = preferred?.name.orEmpty(),
+                lastAssetSizeBytes = preferred?.sizeBytes ?: 0L,
                 lastPublishedAt = release.publishedAt.ifBlank { saved.lastPublishedAt },
-                lastCheckedAtMillis = System.currentTimeMillis()
+                lastCheckedAtMillis = System.currentTimeMillis(),
+                lastAssetMatchKind = resolution.matchKind,
+                lastAssetAbi = resolution.matchedAbi,
+                lastReleaseAssetCount = release.assets.size,
+                lastAssetHint = resolution.hintMessage
             )
             SettingsDataStore(context.applicationContext).updateTrackedGitHubRepos(listOf(updated))
             updated

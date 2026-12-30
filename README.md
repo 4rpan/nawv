@@ -2,6 +2,10 @@
 
 Sign, patch, and install APKs on-device with APK Signature Scheme v3.
 
+[![Download Latest APK](https://img.shields.io/github/v/release/4rpan/nawv?style=for-the-badge&logo=android&logoColor=white&label=Download%20Latest%20APK&color=238636)](https://github.com/4rpan/nawv/releases/latest)
+
+> **Status — Feature Complete:** The full scope of `nawv` is realized and roughly done adding new features. Bug fixes will continue to land as needed, and **pull requests are welcome**.
+
 ## Screenshots
 
 | Explore | Import | Installed | Settings |
@@ -15,6 +19,7 @@ Sign, patch, and install APKs on-device with APK Signature Scheme v3.
 - **APK patching** — edit app name, package ID, version, and icon before install
 - **Folder scanning** — scans `Download`, `Nawv`, `Cache`, and custom folders; 1-tap ZIP extraction
 - **GitHub release tracking** — tracks public repos, checks updates every 8h, downloads latest APK/ZIP
+- **Smart ABI detection** — auto-selects matching split ABI variants, falls back to universal builds, and disables auto-update with a hint & manual file picker when no compatible build exists
 - **Installed apps** — launch or uninstall apps installed via `nawv`
 - **Key backup & secrets** — encrypted `.zip` backup/restore, `.env` import/export, key rotation
 

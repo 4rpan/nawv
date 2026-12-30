@@ -450,6 +450,8 @@ fun ImportScreen(
     gitHubImportState.latestRelease?.let { release ->
         GitHubAssetPickerDialog(
             release = release,
+            resolution = gitHubImportState.latestResolution,
+            deviceAbis = gitHubImportState.deviceAbis,
             exploreEntries = exploreEntries,
             onSelectAsset = { asset -> onSelectGitHubAsset(release, asset) },
             onDismiss = onDismissGitHubAssetPicker

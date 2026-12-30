@@ -1,9 +1,12 @@
 package nawv
 
+import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.GitHubRepoRef
 import nawv.data.model.NawvHomeTab
+import nawv.data.model.ReleaseAssetCompatibility
 import nawv.data.model.SavedGitHubRepo
+import nawv.ui.AssetAbiCategory
 import nawv.ui.GitHubReleaseClient
 import nawv.ui.NawvDeepLink
 import nawv.ui.NawvDeepLinkParser
@@ -151,5 +154,128 @@ class NawvDeepLinkAndGitHubTest {
     fun `extracts nawv link from shared text`() {
         val extracted = RemoteUrlDownloader.extractSupportedUrl("Install via nawv://github/4rpan/nawv.")
         assertEquals("nawv://github/4rpan/nawv", extracted)
+    }
+
+    @Test
+    fun `prefers matching split abi variant over universal fallback`() {
+        val release = GitHubLatestRelease(
+            owner = "o",
+            repo = "r",
+            tagName = "v2.0.0",
+            releaseName = "v2.0.0",
+            publishedAt = "",
+            htmlUrl = "",
+            assets = listOf(
+                GitHubReleaseAsset("app-universal-release.apk", "https://github.com/o/r/u.apk", 200, "application/vnd.android.package-archive"),
+                GitHubReleaseAsset("app-armeabi-v7a-release.apk", "https://github.com/o/r/v7.apk", 100, "application/vnd.android.package-archive"),
+                GitHubReleaseAsset("app-aarch64-release.apk", "https://github.com/o/r/v8.apk", 120, "application/vnd.android.package-archive")
+            )
+        )
+        val resolution = GitHubReleaseClient.resolvePreferredAsset(release, listOf("arm64-v8a", "armeabi-v7a"))
+        assertTrue(resolution.isSupported)
+        assertEquals(ReleaseAssetCompatibility.SPLIT_ABI, resolution.matchKind)
+        assertEquals("arm64-v8a", resolution.matchedAbi)
+        assertEquals("app-aarch64-release.apk", resolution.preferredAsset?.name)
+        assertFalse(resolution.usedUniversalFallback)
+    }
+
+    @Test
+    fun `falls back to universal when no matching split abi exists`() {
+        val release = GitHubLatestRelease(
+            owner = "o",
+            repo = "r",
+            tagName = "v2.1.0",
+            releaseName = "v2.1.0",
+            publishedAt = "",
+            htmlUrl = "",
+            assets = listOf(
+                GitHubReleaseAsset("app-x86_64-release.apk", "https://github.com/o/r/x64.apk", 100, "application/vnd.android.package-archive"),
+                GitHubReleaseAsset("app-armeabi-v7a-release.apk", "https://github.com/o/r/v7.apk", 100, "application/vnd.android.package-archive"),
+                GitHubReleaseAsset("app-universal-release.apk", "https://github.com/o/r/u.apk", 200, "application/vnd.android.package-archive")
+            )
+        )
+        val resolution = GitHubReleaseClient.resolvePreferredAsset(release, listOf("arm64-v8a"))
+        assertTrue(resolution.isSupported)
+        assertEquals(ReleaseAssetCompatibility.UNIVERSAL, resolution.matchKind)
+        assertEquals("app-universal-release.apk", resolution.preferredAsset?.name)
+        assertTrue(resolution.usedUniversalFallback)
+        assertTrue(resolution.hintMessage.contains("arm64-v8a"))
+    }
+
+    @Test
+    fun `returns unsupported when neither split abi nor universal exists`() {
+        val release = GitHubLatestRelease(
+            owner = "o",
+            repo = "r",
+            tagName = "v3.0.0",
+            releaseName = "v3.0.0",
+            publishedAt = "",
+            htmlUrl = "",
+            assets = listOf(
+                GitHubReleaseAsset("app-x86_64-release.apk", "https://github.com/o/r/x64.apk", 100, "application/vnd.android.package-archive"),
+                GitHubReleaseAsset("app-x86-release.apk", "https://github.com/o/r/x86.apk", 90, "application/vnd.android.package-archive"),
+                GitHubReleaseAsset("source-bundle.zip", "https://github.com/o/r/src.zip", 50, "application/zip")
+            )
+        )
+        val resolution = GitHubReleaseClient.resolvePreferredAsset(release, listOf("arm64-v8a"))
+        assertFalse(resolution.isSupported)
+        assertNull(resolution.preferredAsset)
+        assertEquals(ReleaseAssetCompatibility.UNSUPPORTED, resolution.matchKind)
+        assertTrue(resolution.hintMessage.contains("arm64-v8a"))
+        assertTrue(resolution.hintMessage.contains("x86_64"))
+    }
+
+    @Test
+    fun `returns no assets when release has no apk or zip files`() {
+        val release = GitHubLatestRelease(
+            owner = "o",
+            repo = "r",
+            tagName = "v3.1.0",
+            releaseName = "v3.1.0",
+            publishedAt = "",
+            htmlUrl = "",
+            assets = emptyList()
+        )
+        val resolution = GitHubReleaseClient.resolvePreferredAsset(release, listOf("arm64-v8a"))
+        assertFalse(resolution.isSupported)
+        assertNull(resolution.preferredAsset)
+        assertEquals(ReleaseAssetCompatibility.NO_ASSETS, resolution.matchKind)
+    }
+
+    @Test
+    fun `detects abi tokens without false positives`() {
+        val alarmAsset = GitHubReleaseAsset("alarm-clock-v2.0.apk", "https://github.com/o/r/a.apk", 100, "")
+        val x64Asset = GitHubReleaseAsset("app-x86_64.apk", "https://github.com/o/r/x.apk", 100, "")
+        val x86Asset = GitHubReleaseAsset("app-x86.apk", "https://github.com/o/r/x86.apk", 100, "")
+
+        assertTrue(GitHubReleaseClient.detectAssetAbis(alarmAsset.name).isEmpty())
+        assertEquals(setOf("x86_64"), GitHubReleaseClient.detectAssetAbis(x64Asset.name))
+        assertEquals(setOf("x86"), GitHubReleaseClient.detectAssetAbis(x86Asset.name))
+        assertEquals(
+            AssetAbiCategory.INCOMPATIBLE_ABI,
+            GitHubReleaseClient.classifyAsset(x64Asset, listOf("x86")).category
+        )
+    }
+
+    @Test
+    fun `decodes legacy SavedGitHubRepo and preserves new compatibility fields`() {
+        val legacyEncoded = "4rpan\tnawv\tv1.4.2\tnawv-arm64-v8a.apk\t1234\t2026-12-20T10:00:00Z\t1000\t2000\tv1.4.0"
+        val legacyDecoded = SavedGitHubRepo.decode(legacyEncoded)
+        assertNotNull(legacyDecoded)
+        assertEquals(ReleaseAssetCompatibility.UNKNOWN, legacyDecoded?.lastAssetMatchKind)
+        assertTrue(legacyDecoded?.canPickAssetsManually == true)
+
+        val unsupported = SavedGitHubRepo(
+            owner = "o",
+            repo = "r",
+            lastTagName = "v1.0.0",
+            lastAssetMatchKind = ReleaseAssetCompatibility.UNSUPPORTED,
+            lastReleaseAssetCount = 2,
+            lastAssetHint = "No arm64-v8a or universal build."
+        )
+        val roundTrip = SavedGitHubRepo.decode(unsupported.encode())
+        assertEquals(unsupported, roundTrip)
+        assertTrue(roundTrip?.isAssetUnsupported == true)
+        assertTrue(roundTrip?.canPickAssetsManually == true)
     }
 }
