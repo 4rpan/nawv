@@ -333,4 +333,35 @@ class NawvDeepLinkAndGitHubTest {
         assertTrue(roundTrip?.isAssetUnsupported == true)
         assertTrue(roundTrip?.canPickAssetsManually == true)
     }
+
+    @Test
+    fun `parses only valid GitHub repo URLs for default auto-tracking`() {
+        assertEquals(
+            GitHubRepoRef("4rpan", "nawv"),
+            GitHubRepoRef.parseFromGitHubUrl("https://github.com/4rpan/nawv")
+        )
+        assertEquals(
+            GitHubRepoRef("4rpan", "nawv"),
+            GitHubRepoRef.parseFromGitHubUrl("https://github.com/4rpan/nawv/releases/download/v1.0/app.apk")
+        )
+        assertNull(GitHubRepoRef.parseFromGitHubUrl("https://github.com/settings/tokens"))
+        assertNull(GitHubRepoRef.parseFromGitHubUrl("https://example.com/4rpan/nawv"))
+        assertNull(GitHubRepoRef.parseFromGitHubUrl("4rpan/nawv"))
+    }
+
+    @Test
+    fun `encodes and decodes private repo and lastNotifiedTagName fields`() {
+        val repo = SavedGitHubRepo(
+            owner = "acme",
+            repo = "internal-app",
+            lastTagName = "v2.4.0",
+            downloadedTagName = "v2.3.0",
+            isPrivate = true,
+            lastNotifiedTagName = "v2.3.0"
+        )
+        val decoded = SavedGitHubRepo.decode(repo.encode())
+        assertEquals(repo, decoded)
+        assertTrue(decoded?.isPrivate == true)
+        assertEquals("v2.3.0", decoded?.lastNotifiedTagName)
+    }
 }

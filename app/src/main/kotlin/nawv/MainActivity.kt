@@ -59,12 +59,14 @@ import nawv.ui.KeyBackupDialogMode
 import nawv.ui.KeystoreBackupTab
 import nawv.ui.MainViewModel
 import nawv.ui.SecretsDrawerTab
+import nawv.ui.TrackedRepoUpdateNotifier
 import nawv.ui.components.FloatingIslandBottomBar
 import nawv.ui.components.NawvAdaptiveNavRail
 import nawv.ui.components.WarmTabHost
 import nawv.ui.screens.BringYourOwnApkDrawer
 import nawv.ui.screens.DetectedKeyBackupCard
 import nawv.ui.screens.ExploreScreen
+import nawv.ui.screens.GitHubPatDrawer
 import nawv.ui.screens.ImportScreen
 import nawv.ui.screens.InstallPermissionGuideScreen
 import nawv.ui.screens.InstalledScreen
@@ -78,6 +80,7 @@ import nawv.ui.theme.NawvTheme
 
 private sealed interface IncomingSharePayload {
     data class NawvDeepLink(val uri: Uri) : IncomingSharePayload
+    data class RepoUpdateInstall(val owner: String, val repo: String) : IncomingSharePayload
     data class ApkViewUri(val uri: Uri) : IncomingSharePayload
     data class SharedStreamUri(val uri: Uri) : IncomingSharePayload
     data class SharedText(val text: String) : IncomingSharePayload
@@ -112,6 +115,19 @@ class MainActivity : ComponentActivity() {
     private fun captureIncomingIntent(incomingIntent: Intent?) {
         if (incomingIntent == null) return
         when (incomingIntent.action) {
+            TrackedRepoUpdateNotifier.ACTION_INSTALL_REPO_UPDATE -> {
+                val owner = incomingIntent.getStringExtra(TrackedRepoUpdateNotifier.EXTRA_OWNER).orEmpty()
+                val repo = incomingIntent.getStringExtra(TrackedRepoUpdateNotifier.EXTRA_REPO).orEmpty()
+                if (owner.isNotBlank() && repo.isNotBlank()) {
+                    pendingPayload = IncomingSharePayload.RepoUpdateInstall(owner, repo)
+                } else {
+                    incomingIntent.data?.takeIf {
+                        it.scheme?.equals("nawv", ignoreCase = true) == true
+                    }?.let { uri ->
+                        pendingPayload = IncomingSharePayload.NawvDeepLink(uri)
+                    }
+                }
+            }
             Intent.ACTION_VIEW -> {
                 val uri = incomingIntent.data ?: return
                 when {
@@ -182,6 +198,7 @@ private fun NawvApp(
     val gitHubImportState by viewModel.gitHubImportState.collectAsStateWithLifecycle()
     val pendingRedownload by viewModel.pendingRedownload.collectAsStateWithLifecycle()
     val keyBackupState by viewModel.keyBackup.uiState.collectAsStateWithLifecycle()
+    val gitHubPatState by viewModel.gitHubPat.uiState.collectAsStateWithLifecycle()
     var startupPermissionsDismissed by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
 
@@ -244,6 +261,10 @@ private fun NawvApp(
             is IncomingSharePayload.NawvDeepLink -> {
                 viewModel.handleNawvUrl(payload.uri.toString())
             }
+            is IncomingSharePayload.RepoUpdateInstall -> {
+                viewModel.selectHomeTab(NawvHomeTab.IMPORT)
+                viewModel.addAndDownloadGitHubRepo(payload.owner, payload.repo)
+            }
             is IncomingSharePayload.ApkViewUri -> {
                 viewModel.byoApk.loadApkFromUri(payload.uri, deleteSourceAfterSign = false)
             }
@@ -271,6 +292,21 @@ private fun NawvApp(
             showStartupPermissions -> RootGate.STARTUP_PERMISSIONS
             uiState.showInstallPermissionGuide -> RootGate.PERMISSION_GUIDE
             else -> RootGate.MAIN
+        }
+
+        if ((rootGate == RootGate.STARTUP_PERMISSIONS || rootGate == RootGate.MAIN) && gitHubPatState.isOpen) {
+            GitHubPatDrawer(
+                state = gitHubPatState,
+                settings = settings,
+                onSelectTokenType = viewModel.gitHubPat::selectTokenType,
+                onUpdateTokenInput = viewModel.gitHubPat::updateTokenInput,
+                onVerifyAndSave = { viewModel.gitHubPat.verifyAndSaveToken() },
+                onRefreshAccount = viewModel.gitHubPat::refreshConnectedAccount,
+                onDisconnect = viewModel.gitHubPat::disconnectToken,
+                onNotificationPermissionResult = viewModel.gitHubPat::refreshNotificationStatus,
+                onNotify = viewModel::showToast,
+                onDismiss = viewModel.gitHubPat::dismissDrawer
+            )
         }
 
         if (rootGate == RootGate.MAIN && byoApkState.isOpen) {
@@ -426,9 +462,12 @@ private fun NawvApp(
                             RootGate.STARTUP_PERMISSIONS -> StartupPermissionsScreen(
                                 hasStorageAccess = explorerState.hasStorageAccess,
                                 canInstallUnknownApps = uiState.canInstallUnknownApps,
+                                gitHubPatConnected = settings.gitHubPatConnected,
+                                gitHubUsername = settings.gitHubUsername,
                                 onRequestAllFilesAccess = requestAllFilesAccess,
                                 onLegacyStoragePermissionResult = viewModel.localExplorer::onLegacyPermissionsResult,
                                 onRequestInstallPermission = openInstallPermissionSettings,
+                                onConnectGitHub = viewModel.gitHubPat::openDrawer,
                                 onContinue = { startupPermissionsDismissed = true },
                                 appIcon = {
                                     Box(
@@ -529,6 +568,10 @@ private fun NawvApp(
                                                         prefilledUrl = prefilledImportUrl,
                                                         savedGitHubRepos = settings.savedGitHubRepos,
                                                         gitHubImportState = gitHubImportState,
+                                                        gitHubPatConnected = settings.gitHubPatConnected,
+                                                        gitHubUsername = settings.gitHubUsername,
+                                                        gitHubRateLimitRemaining = settings.gitHubRateLimitRemaining,
+                                                        gitHubRateLimitLimit = settings.gitHubRateLimitLimit,
                                                         exploreEntries = explorerState.entries,
                                                         downloadedFiles = settings.downloadedFiles,
                                                         pendingRedownload = pendingRedownload,
@@ -567,6 +610,7 @@ private fun NawvApp(
                                                         onDismissGitHubAssetPicker = viewModel::dismissGitHubAssetPicker,
                                                         onClearGitHubError = viewModel::clearGitHubImportError,
                                                         onCancelRemoteDownload = viewModel::cancelRemoteDownload,
+                                                        onOpenGitHubPatDrawer = viewModel.gitHubPat::openDrawer,
                                                         onNotify = viewModel::showToast
                                                     )
                                                 }
@@ -575,6 +619,7 @@ private fun NawvApp(
                                                     keystoreInfo = uiState.keystoreInfo,
                                                     keyProtectionStatus = uiState.keyProtectionStatus,
                                                     canInstallUnknownApps = uiState.canInstallUnknownApps,
+                                                    hasNotificationPermission = gitHubPatState.hasNotificationPermission,
                                                     hasDetectedBackup = keyBackupState.detectedBackup != null,
                                                     explorerState = explorerState,
                                                     onToggleAutoSign = viewModel::setAutoSignUnsigned,
@@ -584,6 +629,8 @@ private fun NawvApp(
                                                     onOpenBackupDrawer = {
                                                         viewModel.keyBackup.openBackupDrawer(KeystoreBackupTab.BACKUP)
                                                     },
+                                                    onOpenGitHubPatDrawer = viewModel.gitHubPat::openDrawer,
+                                                    onNotificationPermissionResult = viewModel.gitHubPat::refreshNotificationStatus,
                                                     onOpenGitHub = openGitHubRepo,
                                                     onSetupInstallPermission = openInstallPermissionSettings,
                                                     onRequestAllFilesAccess = requestAllFilesAccess,

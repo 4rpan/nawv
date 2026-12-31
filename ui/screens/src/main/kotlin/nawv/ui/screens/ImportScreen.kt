@@ -33,8 +33,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -228,6 +230,10 @@ fun ImportScreen(
     prefilledUrl: String? = null,
     savedGitHubRepos: List<SavedGitHubRepo> = emptyList(),
     gitHubImportState: GitHubImportUiState = GitHubImportUiState(),
+    gitHubPatConnected: Boolean = false,
+    gitHubUsername: String = "",
+    gitHubRateLimitRemaining: Int = -1,
+    gitHubRateLimitLimit: Int = -1,
     exploreEntries: List<LocalArchiveEntry> = emptyList(),
     downloadedFiles: List<DownloadedFileRecord> = emptyList(),
     pendingRedownload: PendingRedownloadPrompt? = null,
@@ -252,6 +258,7 @@ fun ImportScreen(
     onDismissGitHubAssetPicker: () -> Unit = {},
     onClearGitHubError: () -> Unit = {},
     onCancelRemoteDownload: () -> Unit = {},
+    onOpenGitHubPatDrawer: () -> Unit = {},
     onNotify: (String) -> Unit
 ) {
     val gh = LocalGitHubColors.current
@@ -674,13 +681,124 @@ fun ImportScreen(
                     parsedLink.protocol == ImportProtocol.GITHUB_REPO
             ) {
                 Text(
-                    text = "Tip: Only add username/repo of a public repo — it'll automatically start tracking releases.",
+                    text = if (gitHubPatConnected) {
+                        "Tip: Any GitHub URL (public or private) is automatically added to your tracking list."
+                    } else {
+                        "Tip: Any GitHub URL or owner/repo is automatically added to your tracking list."
+                    },
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                     color = gh.inkSecondary,
                     modifier = Modifier
                         .padding(horizontal = 4.dp)
                         .testTag("import_github_tip")
                 )
+            }
+
+            // GitHub rate limit & GraphQL PAT prompt (or connected status pill)
+            if (!gitHubPatConnected) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = gh.surfaceCard,
+                    border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onOpenGitHubPatDrawer() }
+                        .testTag("import_github_pat_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(gh.accentTint),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Key,
+                                contentDescription = null,
+                                tint = gh.accentBright,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "GitHub limits 60 req/hr per IP",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = gh.inkPrimary
+                            )
+                            Text(
+                                text = "Set up a PAT to use optimized GraphQL API requests, private repos & 15m checks.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                                color = gh.inkSecondary
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = gh.accentTint,
+                            border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "Setup",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = gh.accentBright,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = gh.successTint.copy(alpha = 0.45f),
+                    border = BorderStroke(0.75.dp, gh.successFg.copy(alpha = 0.3f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onOpenGitHubPatDrawer() }
+                        .testTag("import_github_connected_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VerifiedUser,
+                            contentDescription = null,
+                            tint = gh.successFg,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = buildString {
+                                append("GitHub connected")
+                                if (gitHubUsername.isNotBlank()) append(" as @$gitHubUsername")
+                                append(" · GraphQL")
+                                if (gitHubRateLimitRemaining >= 0 && gitHubRateLimitLimit > 0) {
+                                    append(" ($gitHubRateLimitRemaining/$gitHubRateLimitLimit)")
+                                }
+                            },
+                            style = MonoDetailStyle.copy(fontSize = 11.sp),
+                            color = gh.successFg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
             }
 
             // Active download progress card
@@ -839,6 +957,8 @@ fun ImportScreen(
                 savedRepos = savedGitHubRepos,
                 gitHubState = gitHubImportState,
                 isDownloading = remoteDownload.isDownloading || isExtractingZip,
+                gitHubPatConnected = gitHubPatConnected,
+                gitHubUsername = gitHubUsername,
                 exploreEntries = exploreEntries,
                 downloadedFiles = downloadedFiles,
                 onDownloadLatest = onDownloadLatestGitHubRepo,

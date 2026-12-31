@@ -72,6 +72,8 @@ internal fun SavedGitHubReposSection(
     savedRepos: List<SavedGitHubRepo>,
     gitHubState: GitHubImportUiState,
     isDownloading: Boolean,
+    gitHubPatConnected: Boolean = false,
+    gitHubUsername: String = "",
     exploreEntries: List<LocalArchiveEntry> = emptyList(),
     downloadedFiles: List<DownloadedFileRecord> = emptyList(),
     onDownloadLatest: (SavedGitHubRepo) -> Unit,
@@ -106,9 +108,14 @@ internal fun SavedGitHubReposSection(
                     color = gh.inkMuted
                 )
                 Text(
-                    text = "Auto-checks every 8h",
+                    text = if (gitHubPatConnected) {
+                        val who = if (gitHubUsername.isNotBlank()) " @$gitHubUsername" else ""
+                        "Auto-checks every 15m · GraphQL$who"
+                    } else {
+                        "Auto-checks every 8h · 60 req/hr IP limit"
+                    },
                     fontSize = 11.sp,
-                    color = gh.inkMuted.copy(alpha = 0.78f)
+                    color = if (gitHubPatConnected) gh.successFg.copy(alpha = 0.85f) else gh.inkMuted.copy(alpha = 0.78f)
                 )
             }
             RepoPillButton(
@@ -404,7 +411,7 @@ private fun TrackedRepoCard(
                         }
                     }
 
-                    if (abiLabel.isNotBlank() || sizeLabel.isNotBlank() || assetKind.isNotBlank()) {
+                    if (repo.isPrivate || abiLabel.isNotBlank() || sizeLabel.isNotBlank() || assetKind.isNotBlank()) {
                         FlowRow(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -412,6 +419,15 @@ private fun TrackedRepoCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
+                            if (repo.isPrivate) {
+                                RepoMetaChip(
+                                    text = "Private",
+                                    textColor = gh.warning,
+                                    containerColor = gh.warningTint,
+                                    borderColor = gh.warning.copy(alpha = 0.35f),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                             if (abiLabel.isNotBlank()) {
                                 val isSplit = repo.lastAssetMatchKind == ReleaseAssetCompatibility.SPLIT_ABI
                                 RepoMetaChip(

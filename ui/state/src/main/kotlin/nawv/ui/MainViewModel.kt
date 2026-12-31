@@ -151,6 +151,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onShowToast = ::showToast
     )
 
+    val gitHubPat: GitHubPatController = GitHubPatController(
+        application = application,
+        scope = viewModelScope,
+        settingsStore = settingsStore,
+        onConnectedRefreshRepos = { checkAllTrackedReposNow(silent = true) },
+        onShowToast = ::showToast
+    )
+
     init {
         observeInstallResults()
         initializeStartup()
@@ -160,7 +168,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             settingsStore.ensureDefaultReposSeeded()
             settingsStore.settingsFlow.first()
-            TrackedRepoUpdateScheduler.ensureScheduled(getApplication())
+            gitHubPat.syncStoredStateWithKeystore()
+            TrackedRepoUpdateNotifier.ensureChannel(getApplication())
             _uiState.update { it.copy(settingsLoaded = true) }
             runCatching { signManager.ensureKeystoreInfo() }
                 .onSuccess { info ->
@@ -295,6 +304,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val app = getApplication<Application>()
+        // Any GitHub URL added or downloaded is tracked by default.
+        GitHubRepoRef.parseFromGitHubUrl(trimmed)?.let { ghRef ->
+            viewModelScope.launch {
+                val now = System.currentTimeMillis()
+                settingsStore.upsertSavedGitHubRepo(
+                    SavedGitHubRepo(
+                        owner = ghRef.owner,
+                        repo = ghRef.repo,
+                        addedAtMillis = now
+                    )
+                )
+            }
+        }
+        val patToken = gitHubPat.loadSavedToken()
         val hasStorage = localExplorer.hasStorageAccess()
         val targetDir = if (hasStorage) {
             localExplorer.ensureNawvDirectories()
@@ -332,6 +355,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rawUrl = trimmed,
                     targetDir = targetDir,
                     overwriteExisting = forceRedownload,
+                    authToken = patToken,
                     onProgress = { name, bytesRead, totalBytes ->
                         _remoteDownloadState.update {
                             it.copy(
@@ -642,13 +666,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         resolution.hintMessage
                     } else {
                         ""
-                    }
+                    },
+                    isPrivate = release.isPrivate
                 )
             )
         }
+        val targetDownloadUrl = if (release.isPrivate && asset.apiUrl.isNotBlank()) {
+            asset.apiUrl
+        } else {
+            asset.downloadUrl
+        }
         _prefilledImportUrl.value = asset.downloadUrl
         downloadFromUrl(
-            rawUrl = asset.downloadUrl,
+            rawUrl = targetDownloadUrl,
             expectedFileName = asset.name,
             onDownloaded = {
                 viewModelScope.launch {
@@ -750,7 +780,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         activeGitHubFetchJob = viewModelScope.launch {
-            val result = runCatching { GitHubReleaseClient.fetchLatestRelease(ref) }
+            val nowAdded = System.currentTimeMillis()
+            // Add any GitHub repository URL to the tracking list immediately by default.
+            settingsStore.upsertSavedGitHubRepo(
+                SavedGitHubRepo(
+                    owner = ref.owner,
+                    repo = ref.repo,
+                    addedAtMillis = nowAdded
+                )
+            )
+            val patToken = gitHubPat.loadSavedToken()
+            val result = runCatching { GitHubReleaseClient.fetchLatestRelease(ref, authToken = patToken) }
             activeGitHubFetchJob = null
             result.onSuccess { release ->
                 val resolution = GitHubReleaseClient.resolvePreferredAsset(
@@ -772,7 +812,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         lastAssetMatchKind = resolution.matchKind,
                         lastAssetAbi = resolution.matchedAbi,
                         lastReleaseAssetCount = release.assets.size,
-                        lastAssetHint = resolution.hintMessage
+                        lastAssetHint = resolution.hintMessage,
+                        isPrivate = release.isPrivate
                     )
                 )
 
@@ -824,8 +865,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 showToast(fetchMsg)
                 _prefilledImportUrl.value = target.downloadUrl
+                val targetDownloadUrl = if (release.isPrivate && target.apiUrl.isNotBlank()) {
+                    target.apiUrl
+                } else {
+                    target.downloadUrl
+                }
                 downloadFromUrl(
-                    rawUrl = target.downloadUrl,
+                    rawUrl = targetDownloadUrl,
                     expectedFileName = target.name,
                     onDownloaded = {
                         viewModelScope.launch {
@@ -861,7 +907,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         selectHomeTab(NawvHomeTab.IMPORT)
         _prefilledImportUrl.value = extracted
+        val isDirectAsset = extracted.substringBefore('?').substringBefore('#').lowercase().let {
+            it.contains("/releases/download/") || it.endsWith(".apk") || it.endsWith(".zip")
+        }
+        val ghRef = if (!isDirectAsset) GitHubRepoRef.parseFromGitHubUrl(extracted) else null
         when {
+            ghRef != null -> addAndDownloadGitHubRepo(ghRef.owner, ghRef.repo)
             RemoteUrlDownloader.isHttpOrHttps(extracted) -> downloadFromUrl(extracted)
             RemoteUrlDownloader.isFtp(extracted) -> showToast("FTP downloads are not implemented yet.")
             RemoteUrlDownloader.isMagnet(extracted) -> showToast("Magnet links are not implemented yet.")
@@ -933,6 +984,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         byoApk.refreshInstalledStatus()
         keyBackup.refreshDetectedBackup()
+        gitHubPat.refreshNotificationStatus()
     }
 
     fun unknownSourcesIntent() = installManager.unknownSourcesSettingsIntent()

@@ -22,12 +22,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.InstallMobile
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import nawv.ui.components.GitHubPillBadge
 import nawv.ui.components.GitHubPrimaryButton
 import nawv.ui.components.GitHubSecondaryButton
 import nawv.ui.theme.LocalGitHubColors
@@ -53,9 +57,12 @@ import nawv.ui.theme.LocalGitHubColors
 fun StartupPermissionsScreen(
     hasStorageAccess: Boolean,
     canInstallUnknownApps: Boolean,
+    gitHubPatConnected: Boolean = false,
+    gitHubUsername: String = "",
     onRequestAllFilesAccess: () -> Unit,
     onLegacyStoragePermissionResult: (Boolean) -> Unit,
     onRequestInstallPermission: () -> Unit,
+    onConnectGitHub: () -> Unit = {},
     onContinue: () -> Unit,
     appIcon: @Composable () -> Unit = {}
 ) {
@@ -106,102 +113,160 @@ fun StartupPermissionsScreen(
                 .widthIn(max = 600.dp)
                 .fillMaxSize()
         ) {
-            // Branded onboarding header with app icon & tagline
             Column(
                 modifier = Modifier
+                    .weight(1f)
                     .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                gh.accent.copy(alpha = 0.08f),
-                                Color.Transparent
+                    .verticalScroll(rememberScrollState())
+            ) {
+                // Branded onboarding header with app icon & tagline
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    gh.accent.copy(alpha = 0.08f),
+                                    Color.Transparent
+                                )
                             )
                         )
-                    )
-                    .padding(horizontal = 24.dp, vertical = 32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(84.dp)
-                        .clip(RoundedCornerShape(22.dp))
-                        .border(1.dp, gh.accent.copy(alpha = 0.35f), RoundedCornerShape(22.dp)),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    appIcon()
+                    Box(
+                        modifier = Modifier
+                            .size(84.dp)
+                            .clip(RoundedCornerShape(22.dp))
+                            .border(1.dp, gh.accent.copy(alpha = 0.35f), RoundedCornerShape(22.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        appIcon()
+                    }
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Text(
+                        text = "nawv",
+                        style = MaterialTheme.typography.displayMedium.copy(
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.6).sp
+                        ),
+                        color = gh.inkPrimary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Ship your vibe coded apps with ease.\nSign, Install, Update!",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            lineHeight = 21.sp
+                        ),
+                        color = gh.inkSecondary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
-                Spacer(modifier = Modifier.height(18.dp))
-                Text(
-                    text = "nawv",
-                    style = MaterialTheme.typography.displayMedium.copy(
-                        fontSize = 28.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.6).sp
-                    ),
-                    color = gh.inkPrimary
+
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "PERMISSIONS",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.8.sp
+                        ),
+                        color = gh.inkMuted
+                    )
+                    Text(
+                        text = "Grant access to scan folders, sign APKs, and install updates.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = gh.inkSecondary
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+
+                StartupPermissionRow(
+                    icon = Icons.Outlined.FolderOpen,
+                    title = "File access",
+                    subtitle = "Scan Downloads & manage Nawv folders",
+                    granted = hasStorageAccess,
+                    onClick = requestStoragePermission,
+                    testTag = "startup_permission_storage_row"
                 )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Ship your vibe coded apps with ease.\nSign, Install, Update!",
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp
-                    ),
-                    color = gh.inkSecondary,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
+                HorizontalDivider(
+                    thickness = 0.5.dp,
+                    color = gh.border,
+                    modifier = Modifier.padding(horizontal = 16.dp)
                 )
+                StartupPermissionRow(
+                    icon = Icons.Outlined.InstallMobile,
+                    title = "Install unknown apps",
+                    subtitle = "Required to install and update APKs",
+                    granted = canInstallUnknownApps,
+                    onClick = onRequestInstallPermission,
+                    testTag = "startup_permission_install_row"
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+
+                // Optional GitHub PAT Setup section
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "GITHUB",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.8.sp
+                            ),
+                            color = gh.inkMuted
+                        )
+                        GitHubPillBadge(
+                            text = "Optional",
+                            textColor = gh.inkSecondary,
+                            containerColor = gh.surfaceSubtle,
+                            borderColor = gh.border
+                        )
+                    }
+                    Text(
+                        text = "Track private repos, use GraphQL API (5,000 req/hr), and get 15-min update alerts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = gh.inkSecondary
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+
+                StartupPermissionRow(
+                    icon = Icons.Outlined.Key,
+                    title = "Connect GitHub (w/ PAT)",
+                    subtitle = if (gitHubPatConnected && gitHubUsername.isNotBlank()) {
+                        "Connected as @$gitHubUsername · 15m checks active"
+                    } else {
+                        "Optional · Private repos & optimized GraphQL API"
+                    },
+                    granted = gitHubPatConnected,
+                    grantedLabel = "Connected",
+                    actionLabel = "Connect",
+                    allowClickWhenGranted = true,
+                    badgeText = if (!gitHubPatConnected) "Optional" else null,
+                    onClick = onConnectGitHub,
+                    testTag = "startup_connect_github_row"
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border)
             }
-
-            HorizontalDivider(thickness = 0.5.dp, color = gh.border)
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = "PERMISSIONS",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.8.sp
-                    ),
-                    color = gh.inkMuted
-                )
-                Text(
-                    text = "Grant access to scan folders, sign APKs, and install updates.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = gh.inkSecondary
-                )
-            }
-
-            HorizontalDivider(thickness = 0.5.dp, color = gh.border)
-
-            StartupPermissionRow(
-                icon = Icons.Outlined.FolderOpen,
-                title = "File access",
-                subtitle = "Scan Downloads & manage Nawv folders",
-                granted = hasStorageAccess,
-                onClick = requestStoragePermission,
-                testTag = "startup_permission_storage_row"
-            )
-            HorizontalDivider(
-                thickness = 0.5.dp,
-                color = gh.border,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-            StartupPermissionRow(
-                icon = Icons.Outlined.InstallMobile,
-                title = "Install unknown apps",
-                subtitle = "Required to install and update APKs",
-                granted = canInstallUnknownApps,
-                onClick = onRequestInstallPermission,
-                testTag = "startup_permission_install_row"
-            )
-            HorizontalDivider(thickness = 0.5.dp, color = gh.border)
-
-            Spacer(modifier = Modifier.weight(1f))
 
             HorizontalDivider(thickness = 0.5.dp, color = gh.border)
             Column(
@@ -253,14 +318,18 @@ private fun StartupPermissionRow(
     subtitle: String,
     granted: Boolean,
     onClick: () -> Unit,
-    testTag: String
+    testTag: String,
+    grantedLabel: String = "Granted",
+    actionLabel: String = "Grant",
+    allowClickWhenGranted: Boolean = false,
+    badgeText: String? = null
 ) {
     val gh = LocalGitHubColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 72.dp)
-            .clickable(enabled = !granted, onClick = onClick)
+            .clickable(enabled = !granted || allowClickWhenGranted, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp)
             .testTag(testTag),
         verticalAlignment = Alignment.CenterVertically,
@@ -289,12 +358,25 @@ private fun StartupPermissionRow(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(
-                text = title,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                color = gh.inkPrimary
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = gh.inkPrimary
+                )
+                if (!badgeText.isNullOrBlank()) {
+                    GitHubPillBadge(
+                        text = badgeText,
+                        textColor = gh.inkMuted,
+                        containerColor = gh.surfaceSubtle,
+                        borderColor = gh.border
+                    )
+                }
+            }
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -323,7 +405,7 @@ private fun StartupPermissionRow(
                     )
                 }
                 Text(
-                    text = if (granted) "Granted" else "Grant",
+                    text = if (granted) grantedLabel else actionLabel,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (granted) gh.successFg else gh.inkSecondary

@@ -52,6 +52,7 @@ import nawv.signing.KeystoreInfo
 import nawv.signing.SecretProtectionStatus
 import nawv.ui.ExploreFolderKind
 import nawv.ui.LocalExplorerUiState
+import nawv.ui.components.GitHubPillBadge
 import nawv.ui.components.PermissionStatusPill
 import nawv.ui.theme.LocalGitHubColors
 import nawv.ui.theme.MonoDetailStyle
@@ -62,11 +63,14 @@ fun InstallerSettingsScreen(
     keystoreInfo: KeystoreInfo?,
     keyProtectionStatus: SecretProtectionStatus = SecretProtectionStatus.STANDARD,
     canInstallUnknownApps: Boolean,
+    hasNotificationPermission: Boolean = true,
     hasDetectedBackup: Boolean = false,
     explorerState: LocalExplorerUiState,
     onToggleAutoSign: (Boolean) -> Unit,
     onOpenSecretsDrawer: () -> Unit,
     onOpenBackupDrawer: () -> Unit,
+    onOpenGitHubPatDrawer: () -> Unit = {},
+    onNotificationPermissionResult: () -> Unit = {},
     onOpenGitHub: () -> Unit,
     onSetupInstallPermission: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
@@ -102,6 +106,12 @@ fun InstallerSettingsScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) onExtraFolderGranted(uri)
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        onNotificationPermissionResult()
     }
 
     LazyColumn(
@@ -326,7 +336,87 @@ fun InstallerSettingsScreen(
             HorizontalDivider(thickness = 0.5.dp, color = gh.border)
         }
 
-        // Section: Permissions (ONLY Install unknown apps + File access)
+        // Section: GitHub PAT & Private Repos
+        item(key = "settings_github_pat_header") {
+            SettingsSectionLabel("GITHUB · PAT & PRIVATE REPOS")
+        }
+
+        item(key = "settings_github_pat_row") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenGitHubPatDrawer() }
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag("settings_github_pat_button"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Key,
+                    contentDescription = null,
+                    tint = if (settings.gitHubPatConnected) gh.successFg else gh.accentBright,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (settings.gitHubPatConnected && settings.gitHubUsername.isNotBlank()) {
+                                val display = settings.gitHubDisplayName.takeIf {
+                                    it.isNotBlank() && !it.equals(settings.gitHubUsername, ignoreCase = true)
+                                }
+                                if (display != null) "$display (@${settings.gitHubUsername})"
+                                else "@${settings.gitHubUsername}"
+                            } else {
+                                "Connect GitHub (PAT)"
+                            },
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = gh.inkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (settings.gitHubPatConnected) {
+                            GitHubPillBadge(
+                                text = "GraphQL",
+                                textColor = gh.successFg,
+                                containerColor = gh.successTint,
+                                borderColor = gh.successFg.copy(alpha = 0.4f)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (settings.gitHubPatConnected) {
+                            buildString {
+                                append("Private repos · Auto-checks every 15m")
+                                if (settings.gitHubRateLimitRemaining >= 0 && settings.gitHubRateLimitLimit > 0) {
+                                    append(" · ${settings.gitHubRateLimitRemaining}/${settings.gitHubRateLimitLimit}")
+                                }
+                            }
+                        } else {
+                            "Bypass 60 req/hr limit · GraphQL, private repos & 15m checks"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (settings.gitHubPatConnected) gh.successFg else gh.inkMuted
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Configure GitHub PAT",
+                    tint = gh.inkMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+        }
+
+        // Section: Permissions (Install unknown apps + File access + Notifications on API 33+)
         item(key = "settings_permissions_header") {
             SettingsSectionLabel("PERMISSIONS")
         }
@@ -382,7 +472,42 @@ fun InstallerSettingsScreen(
                 }
                 PermissionStatusPill(granted = explorerState.hasStorageAccess)
             }
-            HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border, modifier = Modifier.padding(horizontal = 16.dp))
+            } else {
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            item(key = "settings_notifications_row") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("settings_notifications_permission_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Update notifications",
+                            fontSize = 15.sp,
+                            color = gh.inkPrimary
+                        )
+                        Text(
+                            text = "Alert with Install action when tracked repos update",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = gh.inkMuted
+                        )
+                    }
+                    PermissionStatusPill(granted = hasNotificationPermission)
+                }
+                HorizontalDivider(thickness = 0.5.dp, color = gh.border)
+            }
         }
 
         // Section: Folders

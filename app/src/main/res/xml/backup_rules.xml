@@ -4,4 +4,5 @@
     <!-- Exclude device-bound AndroidKeyStore-sealed files since hardware keys never leave the device. -->
     <exclude domain="file" path=".nawv_key_snapshot.bin" />
     <exclude domain="file" path=".nawv_ks_creds.bin" />
+    <exclude domain="file" path=".nawv_github_pat.bin" />
 </full-backup-content>

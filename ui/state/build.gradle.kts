@@ -22,6 +22,7 @@ dependencies {
   api(project(":core:signing"))
   api(project(":core:appops"))
   api(project(":core:installer"))
+  api(libs.androidx.core.ktx)
   api(libs.androidx.lifecycle.viewmodel.compose)
   api(libs.androidx.lifecycle.runtime.ktx)
   api(libs.kotlinx.coroutines.android)

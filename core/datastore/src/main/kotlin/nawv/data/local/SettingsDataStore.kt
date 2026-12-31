@@ -62,7 +62,13 @@ data class NawvSettings(
     val extraScanFolderUris: Set<String> = emptySet(),
     val installedByAppPackages: Set<String> = emptySet(),
     val savedGitHubRepos: List<SavedGitHubRepo> = listOf(SavedGitHubRepo.defaultNawv()),
-    val downloadedFiles: List<DownloadedFileRecord> = emptyList()
+    val downloadedFiles: List<DownloadedFileRecord> = emptyList(),
+    val gitHubPatConnected: Boolean = false,
+    val gitHubUsername: String = "",
+    val gitHubDisplayName: String = "",
+    val gitHubRateLimitRemaining: Int = -1,
+    val gitHubRateLimitLimit: Int = -1,
+    val gitHubRateLimitResetAt: String = ""
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -79,6 +85,12 @@ class SettingsDataStore(private val context: Context) {
         val DEFAULT_REPOS_SEEDED = booleanPreferencesKey("default_github_repos_seeded")
         val DEBUG_REPOS_SEEDED = booleanPreferencesKey("debug_github_repos_seeded_v2")
         val DOWNLOADED_FILES = stringSetPreferencesKey("downloaded_files")
+        val GITHUB_PAT_CONNECTED = booleanPreferencesKey("github_pat_connected")
+        val GITHUB_USERNAME = stringPreferencesKey("github_username")
+        val GITHUB_DISPLAY_NAME = stringPreferencesKey("github_display_name")
+        val GITHUB_RATE_REMAINING = intPreferencesKey("github_rate_limit_remaining")
+        val GITHUB_RATE_LIMIT = intPreferencesKey("github_rate_limit_limit")
+        val GITHUB_RATE_RESET_AT = stringPreferencesKey("github_rate_limit_reset_at")
     }
 
     val settingsFlow: Flow<NawvSettings> = context.nawvDataStore.data.map { prefs ->
@@ -107,7 +119,13 @@ class SettingsDataStore(private val context: Context) {
             downloadedFiles = (prefs[Keys.DOWNLOADED_FILES] ?: emptySet())
                 .mapNotNull(DownloadedFileRecord::decode)
                 .distinctBy { it.normalizedUrl }
-                .sortedByDescending { it.downloadedAtMillis }
+                .sortedByDescending { it.downloadedAtMillis },
+            gitHubPatConnected = prefs[Keys.GITHUB_PAT_CONNECTED] ?: false,
+            gitHubUsername = prefs[Keys.GITHUB_USERNAME] ?: "",
+            gitHubDisplayName = prefs[Keys.GITHUB_DISPLAY_NAME] ?: "",
+            gitHubRateLimitRemaining = prefs[Keys.GITHUB_RATE_REMAINING] ?: -1,
+            gitHubRateLimitLimit = prefs[Keys.GITHUB_RATE_LIMIT] ?: -1,
+            gitHubRateLimitResetAt = prefs[Keys.GITHUB_RATE_RESET_AT] ?: ""
         )
     }
 
@@ -231,9 +249,13 @@ class SettingsDataStore(private val context: Context) {
                 ?: repo.addedAtMillis.takeIf { it > 0L }
                 ?: System.currentTimeMillis()
             val resolvedDownloadedTag = repo.downloadedTagName.ifBlank { prev?.downloadedTagName.orEmpty() }
+            val resolvedNotifiedTag = repo.lastNotifiedTagName.ifBlank { prev?.lastNotifiedTagName.orEmpty() }
+            val resolvedPrivate = repo.isPrivate || (prev?.isPrivate ?: false)
             val updated = repo.copy(
                 addedAtMillis = preservedAddedAt,
-                downloadedTagName = resolvedDownloadedTag
+                downloadedTagName = resolvedDownloadedTag,
+                lastNotifiedTagName = resolvedNotifiedTag,
+                isPrivate = resolvedPrivate
             )
             prefs[Keys.SAVED_GITHUB_REPOS] = (existing + updated).map { it.encode() }.toSet()
             prefs[Keys.DEFAULT_REPOS_SEEDED] = true
@@ -248,7 +270,10 @@ class SettingsDataStore(private val context: Context) {
                 .mapNotNull(SavedGitHubRepo::decode)
             val updated = current.map { entry ->
                 if (entry.storageKey == targetKey) {
-                    entry.copy(downloadedTagName = tagName.trim())
+                    entry.copy(
+                        downloadedTagName = tagName.trim(),
+                        lastNotifiedTagName = tagName.trim()
+                    )
                 } else {
                     entry
                 }
@@ -269,10 +294,49 @@ class SettingsDataStore(private val context: Context) {
                 incoming.copy(
                     addedAtMillis = existing.addedAtMillis.takeIf { it > 0L }
                         ?: incoming.addedAtMillis,
-                    downloadedTagName = existing.downloadedTagName.ifBlank { incoming.downloadedTagName }
+                    downloadedTagName = existing.downloadedTagName.ifBlank { incoming.downloadedTagName },
+                    lastNotifiedTagName = incoming.lastNotifiedTagName.ifBlank { existing.lastNotifiedTagName }
                 )
             }
             prefs[Keys.SAVED_GITHUB_REPOS] = merged.map { it.encode() }.toSet()
+        }
+    }
+
+    suspend fun setGitHubAccount(
+        connected: Boolean,
+        username: String,
+        displayName: String,
+        rateLimitRemaining: Int = -1,
+        rateLimitLimit: Int = -1,
+        rateLimitResetAt: String = ""
+    ) {
+        context.nawvDataStore.edit { prefs ->
+            prefs[Keys.GITHUB_PAT_CONNECTED] = connected
+            if (connected) {
+                prefs[Keys.GITHUB_USERNAME] = username.trim()
+                prefs[Keys.GITHUB_DISPLAY_NAME] = displayName.trim()
+                if (rateLimitRemaining >= 0) prefs[Keys.GITHUB_RATE_REMAINING] = rateLimitRemaining
+                if (rateLimitLimit >= 0) prefs[Keys.GITHUB_RATE_LIMIT] = rateLimitLimit
+                if (rateLimitResetAt.isNotBlank()) prefs[Keys.GITHUB_RATE_RESET_AT] = rateLimitResetAt.trim()
+            } else {
+                prefs.remove(Keys.GITHUB_USERNAME)
+                prefs.remove(Keys.GITHUB_DISPLAY_NAME)
+                prefs.remove(Keys.GITHUB_RATE_REMAINING)
+                prefs.remove(Keys.GITHUB_RATE_LIMIT)
+                prefs.remove(Keys.GITHUB_RATE_RESET_AT)
+            }
+        }
+    }
+
+    suspend fun updateGitHubRateLimit(
+        remaining: Int,
+        limit: Int,
+        resetAt: String = ""
+    ) {
+        context.nawvDataStore.edit { prefs ->
+            if (remaining >= 0) prefs[Keys.GITHUB_RATE_REMAINING] = remaining
+            if (limit >= 0) prefs[Keys.GITHUB_RATE_LIMIT] = limit
+            if (resetAt.isNotBlank()) prefs[Keys.GITHUB_RATE_RESET_AT] = resetAt.trim()
         }
     }
 

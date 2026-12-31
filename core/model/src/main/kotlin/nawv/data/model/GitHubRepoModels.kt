@@ -36,10 +36,16 @@ data class GitHubRepoRef(
             val withoutScheme = when {
                 trimmed.startsWith("https://github.com/", ignoreCase = true) ->
                     trimmed.substring("https://github.com/".length)
+                trimmed.startsWith("https://www.github.com/", ignoreCase = true) ->
+                    trimmed.substring("https://www.github.com/".length)
                 trimmed.startsWith("http://github.com/", ignoreCase = true) ->
                     trimmed.substring("http://github.com/".length)
+                trimmed.startsWith("http://www.github.com/", ignoreCase = true) ->
+                    trimmed.substring("http://www.github.com/".length)
                 trimmed.startsWith("github.com/", ignoreCase = true) ->
                     trimmed.substring("github.com/".length)
+                trimmed.startsWith("www.github.com/", ignoreCase = true) ->
+                    trimmed.substring("www.github.com/".length)
                 else -> trimmed
             }
             val cleaned = withoutScheme
@@ -50,14 +56,70 @@ data class GitHubRepoRef(
             if (segments.size < 2) return null
             return create(segments[0], segments[1])
         }
+
+        /**
+         * Strictly parses only explicit GitHub URLs (e.g. https://github.com/owner/repo or
+         * https://github.com/owner/repo/releases/download/v1.0/app.apk), returning null for
+         * non-GitHub hosts or bare text.
+         */
+        fun parseFromGitHubUrl(raw: String): GitHubRepoRef? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val lower = trimmed.lowercase()
+            val isGitHub = lower.startsWith("https://github.com/") ||
+                lower.startsWith("https://www.github.com/") ||
+                lower.startsWith("http://github.com/") ||
+                lower.startsWith("http://www.github.com/")
+            if (!isGitHub) return null
+            val ref = parseFromText(trimmed) ?: return null
+            val reservedOwners = setOf(
+                "settings", "notifications", "explore", "marketplace",
+                "topics", "collections", "events", "sponsors", "login",
+                "join", "features", "enterprise", "pricing", "search",
+                "issues", "pulls", "orgs", "users", "about"
+            )
+            if (ref.owner.lowercase() in reservedOwners) return null
+            return ref
+        }
     }
 }
+
+enum class GitHubPatTokenType(
+    val label: String,
+    val createUrl: String,
+    val summary: String
+) {
+    FINE_GRAINED(
+        label = "Fine-grained",
+        createUrl = "https://github.com/settings/personal-access-tokens/new?name=nawv-apk-updater&description=Track+public+and+private+releases+in+nawv",
+        summary = "Recommended · Repository permissions: Contents (Read-only)"
+    ),
+    CLASSIC(
+        label = "Classic",
+        createUrl = "https://github.com/settings/tokens/new?description=nawv-apk-updater&scopes=repo",
+        summary = "Classic scope: repo (private & public releases)"
+    )
+}
+
+data class GitHubRateLimitInfo(
+    val limit: Int = 60,
+    val remaining: Int = 60,
+    val resetAtIso: String = "",
+    val usedGraphQl: Boolean = false
+)
+
+data class GitHubAccountInfo(
+    val username: String,
+    val displayName: String = "",
+    val rateLimit: GitHubRateLimitInfo? = null
+)
 
 data class GitHubReleaseAsset(
     val name: String,
     val downloadUrl: String,
     val sizeBytes: Long,
-    val contentType: String
+    val contentType: String,
+    val apiUrl: String = ""
 ) {
     val isApk: Boolean get() = name.endsWith(".apk", ignoreCase = true)
     val isZip: Boolean get() = name.endsWith(".zip", ignoreCase = true)
@@ -70,7 +132,8 @@ data class GitHubLatestRelease(
     val releaseName: String,
     val publishedAt: String,
     val htmlUrl: String,
-    val assets: List<GitHubReleaseAsset>
+    val assets: List<GitHubReleaseAsset>,
+    val isPrivate: Boolean = false
 ) {
     val fullName: String get() = "$owner/$repo"
 }
@@ -104,7 +167,9 @@ data class SavedGitHubRepo(
     val lastAssetMatchKind: ReleaseAssetCompatibility = ReleaseAssetCompatibility.UNKNOWN,
     val lastAssetAbi: String = "",
     val lastReleaseAssetCount: Int = 0,
-    val lastAssetHint: String = ""
+    val lastAssetHint: String = "",
+    val isPrivate: Boolean = false,
+    val lastNotifiedTagName: String = ""
 ) {
     val fullName: String get() = "$owner/$repo"
     val storageKey: String get() = "${owner.lowercase()}/${repo.lowercase()}"
@@ -139,7 +204,9 @@ data class SavedGitHubRepo(
             lastAssetMatchKind.name,
             clean(lastAssetAbi),
             lastReleaseAssetCount.coerceAtLeast(0).toString(),
-            clean(lastAssetHint)
+            clean(lastAssetHint),
+            if (isPrivate) "1" else "0",
+            clean(lastNotifiedTagName)
         ).joinToString("\t")
     }
 
@@ -261,7 +328,9 @@ data class SavedGitHubRepo(
                 lastAssetMatchKind = ReleaseAssetCompatibility.fromName(parts.getOrNull(9)),
                 lastAssetAbi = parts.getOrNull(10).orEmpty(),
                 lastReleaseAssetCount = parts.getOrNull(11)?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-                lastAssetHint = parts.getOrNull(12).orEmpty()
+                lastAssetHint = parts.getOrNull(12).orEmpty(),
+                isPrivate = parts.getOrNull(13)?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false,
+                lastNotifiedTagName = parts.getOrNull(14).orEmpty()
             )
         }
     }

@@ -170,6 +170,73 @@ class AndroidSecretStore(private val context: Context) {
         }
     }
 
+    private val gitHubPatFile: File
+        get() = File(context.filesDir, GITHUB_PAT_FILE_NAME)
+
+    fun hasGitHubPat(): Boolean = gitHubPatFile.exists() && gitHubPatFile.length() > 0L
+
+    /**
+     * Encrypts and stores a GitHub Personal Access Token inside app-private storage
+     * using the device-bound AndroidKeyStore AES-256-GCM master key.
+     */
+    fun saveGitHubPat(token: String): Boolean {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) return false
+        val plain = trimmed.toByteArray(Charsets.UTF_8)
+        return try {
+            val sealed = seal(plain) ?: return false
+            writeFileAtomically(gitHubPatFile, "$GITHUB_PAT_FILE_NAME.tmp", sealed)
+        } finally {
+            Arrays.fill(plain, 0.toByte())
+        }
+    }
+
+    /**
+     * Decrypts and returns the saved GitHub Personal Access Token, or null if absent or unreadable.
+     */
+    fun loadGitHubPat(): String? {
+        val file = gitHubPatFile
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+        return runCatching {
+            val sealed = file.readBytes()
+            val plain = try {
+                unseal(sealed)
+            } finally {
+                Arrays.fill(sealed, 0.toByte())
+            } ?: return@runCatching null
+            try {
+                String(plain, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+            } finally {
+                Arrays.fill(plain, 0.toByte())
+            }
+        }.getOrNull()
+    }
+
+    fun clearGitHubPat() {
+        runCatching {
+            val file = gitHubPatFile
+            if (file.exists()) file.delete()
+        }
+    }
+
+    private fun writeFileAtomically(target: File, tempName: String, bytes: ByteArray): Boolean =
+        runCatching {
+            target.parentFile?.mkdirs()
+            val tmp = File(context.filesDir, tempName)
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+            }
+            true
+        }.getOrDefault(false)
+
     private fun getExistingMasterKey(): SecretKey? {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE_PROVIDER).apply { load(null) }
         return ks.getKey(KEY_ALIAS, null) as? SecretKey
@@ -200,6 +267,7 @@ class AndroidSecretStore(private val context: Context) {
 
     companion object {
         const val SNAPSHOT_FILE_NAME = ".nawv_key_snapshot.bin"
+        const val GITHUB_PAT_FILE_NAME = ".nawv_github_pat.bin"
         private const val ANDROID_KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEY_ALIAS = "nawv_device_secret_key_v1"
         private const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"

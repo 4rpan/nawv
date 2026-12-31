@@ -108,6 +108,7 @@ object RemoteUrlDownloader {
         rawUrl: String,
         targetDir: File,
         overwriteExisting: Boolean = false,
+        authToken: String? = null,
         onProgress: (fileName: String, bytesRead: Long, totalBytes: Long) -> Unit
     ): RemoteDownloadOutcome = withContext(Dispatchers.IO) {
         val initialUrl = rawUrl.trim()
@@ -123,6 +124,7 @@ object RemoteUrlDownloader {
 
         if (!targetDir.exists()) targetDir.mkdirs()
 
+        val cleanToken = authToken?.trim()?.takeIf { it.isNotEmpty() }
         var currentUrl = parsedInitial
         var connection: HttpURLConnection? = null
         var redirects = 0
@@ -137,7 +139,21 @@ object RemoteUrlDownloader {
                 conn.readTimeout = READ_TIMEOUT_MS
                 conn.requestMethod = "GET"
                 conn.setRequestProperty("User-Agent", "nawv-android-installer/1.0")
-                conn.setRequestProperty("Accept", "$APK_MIME,$ZIP_MIME,application/octet-stream,*/*")
+                val isGitHubApiAsset = currentUrl.protocol.equals("https", ignoreCase = true) &&
+                    currentUrl.host.equals("api.github.com", ignoreCase = true)
+                val isGitHubWebHost = currentUrl.protocol.equals("https", ignoreCase = true) &&
+                    (currentUrl.host.equals("github.com", ignoreCase = true) ||
+                        currentUrl.host.equals("www.github.com", ignoreCase = true))
+                if (isGitHubApiAsset && cleanToken != null) {
+                    conn.setRequestProperty("Authorization", "Bearer $cleanToken")
+                    conn.setRequestProperty("Accept", "application/octet-stream")
+                    conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                } else {
+                    if (isGitHubWebHost && cleanToken != null) {
+                        conn.setRequestProperty("Authorization", "Bearer $cleanToken")
+                    }
+                    conn.setRequestProperty("Accept", "$APK_MIME,$ZIP_MIME,application/octet-stream,*/*")
+                }
                 conn.connect()
 
                 val code = conn.responseCode
