@@ -1,30 +1,26 @@
 package nawv.ui.screens
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,11 +41,9 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -71,8 +65,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -92,106 +84,88 @@ import nawv.ui.components.gitHubInputColors
 import nawv.ui.theme.LocalGitHubColors
 import nawv.ui.theme.MonoDetailStyle
 
-private data class BrowserOption(
-    val label: String,
-    val packageName: String,
-    val activityName: String,
-    val iconBitmap: Bitmap?
-)
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
 
-private fun queryInstalledBrowsers(context: Context, targetUrl: String): List<BrowserOption> {
-    if (!targetUrl.startsWith("https://", ignoreCase = true)) return emptyList()
-    val pm = context.packageManager
-    val probeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+private fun openUrlInBrowser(
+    context: Context,
+    url: String,
+    onNotify: (String) -> Unit
+) {
+    val trimmed = url.trim()
+    if (!trimmed.startsWith("https://", ignoreCase = true)) {
+        onNotify("Only https:// links can be opened.")
+        return
+    }
+    val uri = Uri.parse(trimmed)
+    val activity = context.findHostActivity()
+    val launchContext = activity ?: context
+    val needsNewTask = activity == null
+
+    val browserProbe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).apply {
         addCategory(Intent.CATEGORY_BROWSABLE)
     }
-    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        PackageManager.MATCH_ALL
-    } else {
-        0
-    }
-    val resolved = runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    val browserActivities = runCatching {
+        val pm = context.packageManager
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(
-                probeIntent,
-                PackageManager.ResolveInfoFlags.of(flags.toLong())
+                browserProbe,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong())
             )
         } else {
             @Suppress("DEPRECATION")
-            pm.queryIntentActivities(probeIntent, flags)
+            pm.queryIntentActivities(browserProbe, PackageManager.MATCH_ALL)
         }
+        resolved
+            .mapNotNull { it.activityInfo }
+            .filter { it.exported }
+            .distinctBy { "${it.packageName}/${it.name}" }
     }.getOrDefault(emptyList())
 
-    return resolved
-        .mapNotNull { info ->
-            val activityInfo = info.activityInfo ?: return@mapNotNull null
-            if (activityInfo.packageName == context.packageName) return@mapNotNull null
-            val label = runCatching { info.loadLabel(pm).toString() }
-                .getOrDefault(activityInfo.packageName)
-            val iconBmp = runCatching {
-                drawableToBitmap(info.loadIcon(pm), sizePx = 96)
-            }.getOrNull()
-            BrowserOption(
-                label = label,
-                packageName = activityInfo.packageName,
-                activityName = activityInfo.name,
-                iconBitmap = iconBmp
-            )
+    val chooser = if (browserActivities.size >= 2) {
+        val explicitIntents = browserActivities.map { info ->
+            Intent(Intent.ACTION_VIEW, uri).apply {
+                component = ComponentName(info.packageName, info.name)
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
-        .distinctBy { it.packageName }
-        .sortedBy { it.label.lowercase() }
-}
+        Intent.createChooser(explicitIntents.first(), "Open with").apply {
+            putExtra(Intent.EXTRA_INITIAL_INTENTS, explicitIntents.drop(1).toTypedArray())
+            if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    } else {
+        val baseIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        Intent.createChooser(baseIntent, "Open with").apply {
+            if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
 
-private fun drawableToBitmap(drawable: Drawable, sizePx: Int): Bitmap {
-    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bmp)
-    drawable.setBounds(0, 0, canvas.width, canvas.height)
-    drawable.draw(canvas)
-    return bmp
-}
-
-private fun launchUrlWithExplicitBrowser(
-    context: Context,
-    url: String,
-    browser: BrowserOption,
-    onNotify: (String) -> Unit
-) {
-    if (!url.startsWith("https://", ignoreCase = true)) {
-        onNotify("Only secure https:// links can be opened.")
+    if (runCatching { launchContext.startActivity(chooser) }.isSuccess) {
         return
     }
-    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-        addCategory(Intent.CATEGORY_BROWSABLE)
-        setClassName(browser.packageName, browser.activityName)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    runCatching {
-        context.startActivity(intent)
-    }.onFailure {
-        onNotify("Could not open ${browser.label}.")
-    }
-}
 
-private fun launchUrlWithSystemChooser(
-    context: Context,
-    url: String,
-    onNotify: (String) -> Unit
-) {
-    if (!url.startsWith("https://", ignoreCase = true)) {
-        onNotify("Only secure https:// links can be opened.")
+    val fallbackChooser = Intent.createChooser(
+        Intent(Intent.ACTION_VIEW, uri).apply {
+            if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        },
+        "Open with"
+    ).apply {
+        if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    if (runCatching { launchContext.startActivity(fallbackChooser) }.isSuccess) {
         return
     }
-    val baseIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-        addCategory(Intent.CATEGORY_BROWSABLE)
-    }
-    val chooser = Intent.createChooser(baseIntent, "Choose a browser").apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    runCatching {
-        context.startActivity(chooser)
-    }.onFailure {
-        onNotify("No browser found to open link.")
-    }
+
+    copyTextToClipboard(context, "GitHub Token URL", trimmed)
+    onNotify("No browser found — link copied to clipboard")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -199,7 +173,6 @@ private fun launchUrlWithSystemChooser(
 fun GitHubPatDrawer(
     state: GitHubPatDrawerState,
     settings: NawvSettings,
-    onSelectTokenType: (GitHubPatTokenType) -> Unit,
     onUpdateTokenInput: (String) -> Unit,
     onVerifyAndSave: () -> Unit,
     onRefreshAccount: () -> Unit,
@@ -211,123 +184,14 @@ fun GitHubPatDrawer(
     val gh = LocalGitHubColors.current
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val tokenUrl = GitHubPatTokenType.CLASSIC.createUrl
 
     var showToken by remember { mutableStateOf(false) }
-    var browserPickerUrl by remember { mutableStateOf<String?>(null) }
-    var browserOptions by remember { mutableStateOf<List<BrowserOption>>(emptyList()) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
         onNotificationPermissionResult()
-    }
-
-    val openBrowserChooser: (String) -> Unit = { url ->
-        val found = queryInstalledBrowsers(context, url)
-        if (found.isEmpty()) {
-            launchUrlWithSystemChooser(context, url, onNotify)
-        } else {
-            browserOptions = found
-            browserPickerUrl = url
-        }
-    }
-
-    browserPickerUrl?.let { targetUrl ->
-        AlertDialog(
-            onDismissRequest = { browserPickerUrl = null },
-            containerColor = gh.surfaceOverlay,
-            titleContentColor = gh.inkPrimary,
-            textContentColor = gh.inkSecondary,
-            shape = RoundedCornerShape(16.dp),
-            title = {
-                Text(
-                    text = "Choose a browser",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
-                )
-            },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Select which browser should open GitHub token setup:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = gh.inkMuted
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    browserOptions.forEach { option ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = gh.surfaceCard,
-                            border = BorderStroke(0.75.dp, gh.border),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    browserPickerUrl = null
-                                    launchUrlWithExplicitBrowser(context, targetUrl, option, onNotify)
-                                }
-                                .testTag("browser_option_${option.packageName}")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                if (option.iconBitmap != null) {
-                                    Image(
-                                        bitmap = option.iconBitmap.asImageBitmap(),
-                                        contentDescription = option.label,
-                                        modifier = Modifier
-                                            .size(28.dp)
-                                            .clip(RoundedCornerShape(6.dp))
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                        contentDescription = null,
-                                        tint = gh.accentBright,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = option.label,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = gh.inkPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = option.packageName,
-                                        style = MonoDetailStyle.copy(fontSize = 10.5.sp),
-                                        color = gh.inkMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(
-                    onClick = { browserPickerUrl = null },
-                    modifier = Modifier.testTag("browser_picker_cancel")
-                ) {
-                    Text(text = "Cancel", color = gh.inkSecondary)
-                }
-            }
-        )
     }
 
     ModalBottomSheet(
@@ -368,7 +232,7 @@ fun GitHubPatDrawer(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(36.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (settings.gitHubPatConnected) gh.successTint else gh.accentTint),
                         contentAlignment = Alignment.Center
@@ -377,17 +241,17 @@ fun GitHubPatDrawer(
                             imageVector = if (settings.gitHubPatConnected) Icons.Filled.CheckCircle else Icons.Filled.Key,
                             contentDescription = null,
                             tint = if (settings.gitHubPatConnected) gh.successFg else gh.accentBright,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text(
-                            text = "Connect GitHub (PAT)",
+                            text = "GitHub Token",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                             color = gh.inkPrimary
                         )
                         Text(
-                            text = "GraphQL API · Private repos · 15m checks",
+                            text = "GraphQL · Private repos · 15m checks",
                             style = MaterialTheme.typography.bodySmall,
                             color = gh.inkMuted
                         )
@@ -400,13 +264,13 @@ fun GitHubPatDrawer(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
-                        contentDescription = "Close GitHub PAT setup",
+                        contentDescription = "Close",
                         tint = gh.inkSecondary
                     )
                 }
             }
 
-            // Connected account summary card
+            // Connected account summary
             if (settings.gitHubPatConnected && settings.gitHubUsername.isNotBlank()) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -417,7 +281,7 @@ fun GitHubPatDrawer(
                         .testTag("github_pat_connected_card")
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
+                        modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(
@@ -426,7 +290,7 @@ fun GitHubPatDrawer(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .size(32.dp)
                                     .clip(CircleShape)
                                     .background(gh.surfaceCard),
                                 contentAlignment = Alignment.Center
@@ -452,8 +316,13 @@ fun GitHubPatDrawer(
                                     color = gh.inkPrimary
                                 )
                                 Text(
-                                    text = "@${settings.gitHubUsername}",
-                                    style = MonoDetailStyle.copy(fontSize = 11.5.sp),
+                                    text = buildString {
+                                        append("@${settings.gitHubUsername}")
+                                        if (settings.gitHubRateLimitRemaining >= 0 && settings.gitHubRateLimitLimit > 0) {
+                                            append(" · ${settings.gitHubRateLimitRemaining}/${settings.gitHubRateLimitLimit}")
+                                        }
+                                    },
+                                    style = MonoDetailStyle.copy(fontSize = 11.sp),
                                     color = gh.successFg
                                 )
                             }
@@ -466,39 +335,11 @@ fun GitHubPatDrawer(
                         }
 
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.VerifiedUser,
-                                contentDescription = null,
-                                tint = gh.successFg,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = buildString {
-                                    append(state.protectionStatus.label)
-                                    if (settings.gitHubRateLimitRemaining >= 0 && settings.gitHubRateLimitLimit > 0) {
-                                        append(" · ${settings.gitHubRateLimitRemaining}/${settings.gitHubRateLimitLimit} req/hr")
-                                    }
-                                },
-                                style = MonoDetailStyle.copy(fontSize = 11.sp),
-                                color = gh.inkSecondary
-                            )
-                        }
-
-                        Text(
-                            text = "Batched GraphQL API active. Checks tracked repos every 15 minutes and notifies when updates are available.",
-                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
-                            color = gh.inkSecondary
-                        )
-
-                        Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             GitHubSecondaryButton(
-                                text = if (state.isVerifying) "Checking…" else "Verify again",
+                                text = if (state.isVerifying) "Checking…" else "Verify",
                                 icon = Icons.Filled.Refresh,
                                 enabled = !state.isVerifying,
                                 onClick = onRefreshAccount,
@@ -520,10 +361,10 @@ fun GitHubPatDrawer(
                 }
             }
 
-            // Notification permission reminder on Android 13+
+            // Compact notification permission prompt (Android 13+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !state.hasNotificationPermission) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = gh.warningTint,
                     border = BorderStroke(0.75.dp, gh.warning.copy(alpha = 0.35f)),
                     modifier = Modifier.fillMaxWidth()
@@ -531,29 +372,22 @@ fun GitHubPatDrawer(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.NotificationsActive,
                             contentDescription = null,
                             tint = gh.warning,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Enable update notifications",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = gh.warning
-                            )
-                            Text(
-                                text = "Needed to alert you with an Install button when updates drop.",
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                color = gh.inkSecondary
-                            )
-                        }
+                        Text(
+                            text = "Allow notifications for update alerts",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = gh.warning,
+                            modifier = Modifier.weight(1f)
+                        )
                         TextButton(
                             onClick = {
                                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -566,82 +400,24 @@ fun GitHubPatDrawer(
                 }
             }
 
-            // Rate limit & benefit note
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = gh.canvasDeep,
-                border = BorderStroke(0.75.dp, gh.border),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = "Why connect a PAT?",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = gh.inkPrimary
-                    )
-                    Text(
-                        text = "• Unauthenticated GitHub limits requests to 60/hour per IP.\n• With a PAT, nawv uses one optimized GraphQL query for all tracked repos (5,000 req/hr).\n• Unlocks private repo tracking & 15-minute update notifications.",
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
-                        color = gh.inkSecondary
-                    )
-                }
-            }
-
-            // Token type selector (Fine-grained vs Classic)
-            Surface(
-                shape = CircleShape,
-                color = gh.canvasDeep,
-                border = BorderStroke(0.75.dp, gh.border.copy(alpha = 0.7f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    GitHubPatTokenType.entries.forEach { type ->
-                        val selected = state.selectedTokenType == type
-                        DrawerSegmentButton(
-                            label = type.label,
-                            selected = selected,
-                            onClick = { onSelectTokenType(type) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("github_pat_type_${type.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-
-            // Step-by-step instructions with auto-populated URL & explicit browser chooser
-            val tokenType = state.selectedTokenType
+            // Step 1: Generate token
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "STEPS",
+                    text = "1. GENERATE TOKEN",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.8.sp,
                     color = gh.inkMuted
                 )
                 Text(
-                    text = if (tokenType == GitHubPatTokenType.FINE_GRAINED) {
-                        "1. Open the pre-filled link below in your browser.\n2. Under Repository access, select repos to track.\n3. Under Repository permissions, set Contents → Read-only.\n4. Generate the token and paste it below."
-                    } else {
-                        "1. Open the pre-filled link below in your browser.\n2. Scope \"repo\" is pre-selected for public & private releases.\n3. Generate the token and paste it below."
-                    },
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 17.sp),
+                    text = "All repos (repo scope pre-filled).",
+                    style = MaterialTheme.typography.bodySmall,
                     color = gh.inkSecondary
                 )
 
-                // Auto-populated URL box
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = gh.canvasDeep,
@@ -662,7 +438,7 @@ fun GitHubPatDrawer(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = tokenType.createUrl,
+                            text = tokenUrl,
                             style = MonoDetailStyle.copy(fontSize = 11.sp, lineHeight = 14.sp),
                             color = gh.link,
                             maxLines = 2,
@@ -673,14 +449,14 @@ fun GitHubPatDrawer(
                         )
                         IconButton(
                             onClick = {
-                                copyTextToClipboard(context, "GitHub PAT URL", tokenType.createUrl)
-                                onNotify("Token setup URL copied")
+                                copyTextToClipboard(context, "GitHub Token URL", tokenUrl)
+                                onNotify("URL copied")
                             },
                             modifier = Modifier.testTag("github_pat_copy_url_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ContentCopy,
-                                contentDescription = "Copy token setup URL",
+                                contentDescription = "Copy URL",
                                 tint = gh.inkSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -689,12 +465,12 @@ fun GitHubPatDrawer(
                 }
 
                 GitHubSecondaryButton(
-                    text = "Open in browser (choose browser)",
+                    text = "Open in browser",
                     icon = Icons.AutoMirrored.Filled.OpenInNew,
                     containerColor = gh.surfaceSubtle,
                     borderColor = gh.accent.copy(alpha = 0.45f),
                     textColor = gh.accentBright,
-                    onClick = { openBrowserChooser(tokenType.createUrl) },
+                    onClick = { openUrlInBrowser(context, tokenUrl, onNotify) },
                     modifier = Modifier.fillMaxWidth(),
                     testTag = "github_pat_open_browser_button"
                 )
@@ -702,9 +478,9 @@ fun GitHubPatDrawer(
 
             HorizontalDivider(thickness = 0.75.dp, color = gh.border)
 
-            // Token Input
+            // Step 2: Paste & connect
             Text(
-                text = if (settings.gitHubPatConnected) "REPLACE TOKEN" else "PASTE PERSONAL ACCESS TOKEN",
+                text = if (settings.gitHubPatConnected) "2. REPLACE & DONE" else "2. PASTE & DONE",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = 0.8.sp,
@@ -716,7 +492,7 @@ fun GitHubPatDrawer(
                 onValueChange = onUpdateTokenInput,
                 placeholder = {
                     Text(
-                        text = if (tokenType == GitHubPatTokenType.FINE_GRAINED) "github_pat_..." else "ghp_...",
+                        text = "ghp_...",
                         style = MonoDetailStyle.copy(fontSize = 12.sp),
                         color = gh.inkMuted
                     )
@@ -835,7 +611,7 @@ fun GitHubPatDrawer(
             }
 
             GitHubPrimaryButton(
-                text = if (state.isVerifying) "Verifying…" else if (settings.gitHubPatConnected) "Update & Verify Token" else "Verify & Connect",
+                text = if (state.isVerifying) "Verifying…" else if (settings.gitHubPatConnected) "Update Token" else "Connect",
                 icon = if (state.isVerifying) null else Icons.Filled.CheckCircle,
                 enabled = state.tokenInput.isNotBlank() && !state.isVerifying,
                 containerColor = gh.success,
@@ -857,7 +633,7 @@ fun GitHubPatDrawer(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Checking account via GitHub GraphQL API…",
+                        text = "Verifying…",
                         style = MaterialTheme.typography.bodySmall,
                         color = gh.inkMuted
                     )
@@ -865,8 +641,8 @@ fun GitHubPatDrawer(
             }
 
             Text(
-                text = "Stored encrypted with Android Keystore on this device only. Excluded from backups and never logged.",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, lineHeight = 14.sp),
+                text = "Encrypted with Android Keystore.",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
                 color = gh.inkMuted
             )
         }

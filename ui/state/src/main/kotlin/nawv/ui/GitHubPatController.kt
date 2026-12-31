@@ -17,7 +17,7 @@ import nawv.signing.SecretProtectionStatus
 
 data class GitHubPatDrawerState(
     val isOpen: Boolean = false,
-    val selectedTokenType: GitHubPatTokenType = GitHubPatTokenType.FINE_GRAINED,
+    val selectedTokenType: GitHubPatTokenType = GitHubPatTokenType.CLASSIC,
     val tokenInput: String = "",
     val isVerifying: Boolean = false,
     val errorMessage: String? = null,

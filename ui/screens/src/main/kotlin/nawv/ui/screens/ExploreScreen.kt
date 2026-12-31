@@ -140,7 +140,9 @@ fun ExploreScreen(
     val installedApkEntries = remember(filteredEntries) {
         filteredEntries.filter { it.type == LocalEntryType.APK && it.isInstalled }
     }
-    val needsStorageGrant = !state.hasStorageAccess && selectedFolder?.kind != ExploreFolderKind.CUSTOM
+    val needsStorageGrant = !state.hasStorageAccess &&
+        selectedFolder?.kind != ExploreFolderKind.CUSTOM &&
+        filteredEntries.isEmpty()
 
     pendingDeleteEntry?.let { target ->
         val sizeText = Formatter.formatShortFileSize(context, target.sizeBytes.coerceAtLeast(0L))
@@ -179,7 +181,11 @@ fun ExploreScreen(
                         color = gh.inkPrimary
                     )
                     Text(
-                        text = "The installed app stays on your device. Only this installer file will be removed.",
+                        text = if (target.isInstalled) {
+                            "The installed app stays on your device. Only this installer file will be removed."
+                        } else {
+                            "This APK file will be permanently deleted from storage."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = gh.inkSecondary
                     )
@@ -594,7 +600,8 @@ fun ExploreScreen(
                 ) { idx, entry ->
                     val sizeLabel = Formatter.formatShortFileSize(context, entry.sizeBytes.coerceAtLeast(0L))
                     val dateLabel = if (entry.lastModifiedMillis > 0L) {
-                        DateFormat.getDateInstance(DateFormat.SHORT).format(Date(entry.lastModifiedMillis))
+                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                            .format(Date(entry.lastModifiedMillis))
                     } else {
                         ""
                     }
@@ -710,7 +717,7 @@ private fun FlatArchiveRow(
 ) {
     val gh = LocalGitHubColors.current
     val isApk = entry.type == LocalEntryType.APK
-    val canDeleteInstalled = isApk && entry.isInstalled
+    val canDeleteApk = isApk
     val isBusy = isUnzipping || isInstalling || isDeleting
     val iconTint = if (isApk) gh.successFg else gh.warning
     val apkIconBitmap = if (isApk) {
@@ -727,7 +734,7 @@ private fun FlatArchiveRow(
     }
     val meta = buildList {
         add(if (isApk) "APK" else "ZIP")
-        if (canDeleteInstalled) add("Installed")
+        if (isApk && entry.isInstalled) add("Installed")
         if (showFolderLabel) add(entry.folderLabel)
         if (entry.relativeSubPath.isNotBlank()) add(entry.relativeSubPath)
         add(sizeLabel)
@@ -745,7 +752,7 @@ private fun FlatArchiveRow(
                 .fillMaxWidth()
                 .padding(
                     start = 16.dp,
-                    end = if (canDeleteInstalled) 6.dp else 16.dp,
+                    end = if (canDeleteApk) 6.dp else 16.dp,
                     top = 12.dp,
                     bottom = 12.dp
                 ),
@@ -855,7 +862,7 @@ private fun FlatArchiveRow(
                     )
                 }
             }
-            if (canDeleteInstalled) {
+            if (canDeleteApk) {
                 IconButton(
                     onClick = onDeleteClick,
                     enabled = !isBusy,

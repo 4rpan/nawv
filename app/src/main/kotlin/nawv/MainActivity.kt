@@ -2,6 +2,7 @@ package nawv
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -200,6 +201,7 @@ private fun NawvApp(
     val keyBackupState by viewModel.keyBackup.uiState.collectAsStateWithLifecycle()
     val gitHubPatState by viewModel.gitHubPat.uiState.collectAsStateWithLifecycle()
     var startupPermissionsDismissed by rememberSaveable { mutableStateOf(false) }
+    var needsStartupOnboarding by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val context = LocalContext.current
 
     val openGitHubRepo: () -> Unit = {
@@ -237,9 +239,13 @@ private fun NawvApp(
         }
     }
 
-    LaunchedEffect(uiState.canInstallUnknownApps, explorerState.hasStorageAccess) {
-        if (uiState.canInstallUnknownApps && explorerState.hasStorageAccess) {
-            startupPermissionsDismissed = true
+    LaunchedEffect(uiState.settingsLoaded) {
+        if (uiState.settingsLoaded && needsStartupOnboarding == null) {
+            val missingNotifications = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !gitHubPatState.hasNotificationPermission
+            needsStartupOnboarding = !explorerState.hasStorageAccess ||
+                !uiState.canInstallUnknownApps ||
+                missingNotifications
         }
     }
 
@@ -285,10 +291,9 @@ private fun NawvApp(
             )
         }
 
-        val showStartupPermissions = !startupPermissionsDismissed &&
-            (!explorerState.hasStorageAccess || !uiState.canInstallUnknownApps)
+        val showStartupPermissions = needsStartupOnboarding == true && !startupPermissionsDismissed
         val rootGate = when {
-            !uiState.settingsLoaded -> RootGate.LOADING
+            !uiState.settingsLoaded || needsStartupOnboarding == null -> RootGate.LOADING
             showStartupPermissions -> RootGate.STARTUP_PERMISSIONS
             uiState.showInstallPermissionGuide -> RootGate.PERMISSION_GUIDE
             else -> RootGate.MAIN
@@ -298,7 +303,6 @@ private fun NawvApp(
             GitHubPatDrawer(
                 state = gitHubPatState,
                 settings = settings,
-                onSelectTokenType = viewModel.gitHubPat::selectTokenType,
                 onUpdateTokenInput = viewModel.gitHubPat::updateTokenInput,
                 onVerifyAndSave = { viewModel.gitHubPat.verifyAndSaveToken() },
                 onRefreshAccount = viewModel.gitHubPat::refreshConnectedAccount,
@@ -462,11 +466,13 @@ private fun NawvApp(
                             RootGate.STARTUP_PERMISSIONS -> StartupPermissionsScreen(
                                 hasStorageAccess = explorerState.hasStorageAccess,
                                 canInstallUnknownApps = uiState.canInstallUnknownApps,
+                                hasNotificationPermission = gitHubPatState.hasNotificationPermission,
                                 gitHubPatConnected = settings.gitHubPatConnected,
                                 gitHubUsername = settings.gitHubUsername,
                                 onRequestAllFilesAccess = requestAllFilesAccess,
                                 onLegacyStoragePermissionResult = viewModel.localExplorer::onLegacyPermissionsResult,
                                 onRequestInstallPermission = openInstallPermissionSettings,
+                                onNotificationPermissionResult = viewModel.gitHubPat::refreshNotificationStatus,
                                 onConnectGitHub = viewModel.gitHubPat::openDrawer,
                                 onContinue = { startupPermissionsDismissed = true },
                                 appIcon = {

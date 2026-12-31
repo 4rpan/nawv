@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="onboarding_title">nawv</string>
+    <string name="onboarding_subtitle">Sign, install, and update APKs.</string>
+    <string name="onboarding_permissions_label">PERMISSIONS</string>
+    <string name="onboarding_storage_title">File access</string>
+    <string name="onboarding_storage_subtitle">Scan Downloads and APK folders</string>
+    <string name="onboarding_install_title">Install unknown apps</string>
+    <string name="onboarding_install_subtitle">Install and update signed APKs</string>
+    <string name="onboarding_notifications_title">Notifications</string>
+    <string name="onboarding_notifications_subtitle">Alerts when tracked repos update</string>
+    <string name="onboarding_github_title">GitHub token</string>
+    <string name="onboarding_github_subtitle">Private repos and higher API limits</string>
+    <string name="onboarding_optional">Optional</string>
+    <string name="onboarding_allow">Allow</string>
+    <string name="onboarding_allowed">Allowed</string>
+    <string name="onboarding_connect">Connect</string>
+    <string name="onboarding_connected">Connected</string>
+    <string name="onboarding_continue">Continue</string>
+    <string name="onboarding_skip">Skip for now</string>
+    <string name="onboarding_status_all_granted">All set — %1$d of %2$d permissions granted</string>
+    <string name="onboarding_status_progress">%1$d of %2$d permissions granted</string>
+</resources>

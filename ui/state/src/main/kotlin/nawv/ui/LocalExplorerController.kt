@@ -2,12 +2,14 @@ package nawv.ui
 
 import android.Manifest
 import android.app.Application
+import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import nawv.data.local.NawvSettings
@@ -21,6 +23,7 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -172,6 +175,7 @@ class LocalExplorerController(
     private val dismissedDebugFolderIds = mutableSetOf<String>()
     private var latestSettings: NawvSettings = NawvSettings()
     private var settingsInitialized = false
+    private var activeScanJob: Job? = null
     private val zipApkPresenceCache = ConcurrentHashMap<ZipScanCacheKey, Boolean>()
     private val apkMetaCache = ConcurrentHashMap<ZipScanCacheKey, ApkScanMeta>()
 
@@ -221,7 +225,8 @@ class LocalExplorerController(
         scope.launch {
             settingsStore.settingsFlow.collectLatest { settings ->
                 val foldersChanged = !settingsInitialized ||
-                    settings.extraScanFolderUris != latestSettings.extraScanFolderUris
+                    settings.extraScanFolderUris != latestSettings.extraScanFolderUris ||
+                    settings.downloadsFolderUri != latestSettings.downloadsFolderUri
                 latestSettings = settings
                 settingsInitialized = true
                 if (foldersChanged) {
@@ -423,8 +428,13 @@ class LocalExplorerController(
         if (hasStorageAccess()) {
             ensureNawvDirectories()
         }
-        scope.launch {
-            scanFolders(_uiState.value.folders)
+        triggerScan(_uiState.value.folders)
+    }
+
+    private fun triggerScan(folders: List<ExploreFolder>) {
+        activeScanJob?.cancel()
+        activeScanJob = scope.launch {
+            scanFolders(folders)
         }
     }
 
@@ -619,10 +629,10 @@ class LocalExplorerController(
     }
 
     /**
-     * Deletes a single APK installer file from storage when its package is already installed.
+     * Deletes a single APK file from storage.
      */
     fun deleteInstalledApk(entry: LocalArchiveEntry) {
-        if (entry.type != LocalEntryType.APK || !entry.isInstalled) return
+        if (entry.type != LocalEntryType.APK) return
         if (DebugSeedData.isDebugId(entry.id)) {
             dismissedDebugEntryIds.add(entry.id)
             _uiState.update { state ->
@@ -734,8 +744,11 @@ class LocalExplorerController(
         return when (uri.scheme?.lowercase()) {
             "content" -> {
                 if (!entry.rawFileName.endsWith(".apk", ignoreCase = true)) return false
-                runCatching {
+                val docDeleted = runCatching {
                     DocumentsContract.deleteDocument(application.contentResolver, uri)
+                }.getOrDefault(false)
+                if (docDeleted) true else runCatching {
+                    application.contentResolver.delete(uri, null, null) > 0
                 }.getOrDefault(false)
             }
             "file" -> {
@@ -827,12 +840,15 @@ class LocalExplorerController(
             kind = ExploreFolderKind.ALL,
             isGranted = storageGranted
         )
+        val persistedDownloadsUri = settings.downloadsFolderUri
+            .takeIf { it.isNotBlank() && it in persistedUris }
         val downloadsFolder = ExploreFolder(
             id = FOLDER_ID_DOWNLOADS,
             label = "Download",
             kind = ExploreFolderKind.DOWNLOADS,
+            uriString = persistedDownloadsUri,
             pathString = deviceDownloadsDir.absolutePath,
-            isGranted = storageGranted
+            isGranted = storageGranted || persistedDownloadsUri != null
         )
         val nawvFolder = ExploreFolder(
             id = FOLDER_ID_NAWV,
@@ -888,7 +904,7 @@ class LocalExplorerController(
                 nawvDownloadPathLabel = DISPLAY_DOWNLOAD_PATH
             )
         }
-        scope.launch { scanFolders(allFolders) }
+        triggerScan(allFolders)
     }
 
     private suspend fun scanFolders(folders: List<ExploreFolder>) {
@@ -916,18 +932,44 @@ class LocalExplorerController(
                 when (folder.kind) {
                     ExploreFolderKind.ALL -> continue
                     ExploreFolderKind.DOWNLOADS -> {
-                        if (!storageGranted) continue
-                        if (deviceDownloadsDir.exists()) {
-                            scanFileDirectoryRecursively(
-                                root = deviceDownloadsDir,
-                                folder = folder,
-                                isInLocalCache = false,
-                                subPathPrefix = "",
-                                seenPaths = seenPaths,
-                                activeZipKeys = activeZipKeys,
-                                activeApkKeys = activeApkKeys,
-                                installedLookup = installedLookup
-                            ).let(results::addAll)
+                        val beforeCount = results.size
+                        if (storageGranted) {
+                            val candidateDirs = listOf(
+                                deviceDownloadsDir,
+                                File(homeStorageRoot, "Download"),
+                                File(homeStorageRoot, "Downloads")
+                            ).distinctBy { dir ->
+                                runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+                            }
+                            for (dir in candidateDirs) {
+                                if (dir.exists() && dir.isDirectory) {
+                                    runCatching {
+                                        scanFileDirectoryRecursively(
+                                            root = dir,
+                                            folder = folder,
+                                            isInLocalCache = false,
+                                            subPathPrefix = "",
+                                            seenPaths = seenPaths,
+                                            activeZipKeys = activeZipKeys,
+                                            activeApkKeys = activeApkKeys,
+                                            installedLookup = installedLookup
+                                        )
+                                    }.getOrDefault(emptyList()).let(results::addAll)
+                                }
+                            }
+                        }
+                        if (results.size == beforeCount) {
+                            val safUriStr = folder.uriString
+                            if (!safUriStr.isNullOrBlank()) {
+                                results += runCatching {
+                                    scanSafTreeRecursively(folder, Uri.parse(safUriStr), activeZipKeys)
+                                }.getOrDefault(emptyList())
+                            }
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && results.size == beforeCount) {
+                            results += runCatching {
+                                scanMediaStoreDownloads(folder, seenPaths, activeZipKeys)
+                            }.getOrDefault(emptyList())
                         }
                     }
                     ExploreFolderKind.NAWV -> {
@@ -1063,6 +1105,7 @@ class LocalExplorerController(
                 }
                 true
             }
+            .onFail { _, _ -> }
             .maxDepth(MAX_SCAN_DEPTH)
             .forEach { file ->
                 if (entries.size >= MAX_ENTRIES_PER_FOLDER) return@forEach
@@ -1200,6 +1243,76 @@ class LocalExplorerController(
                             )
                         }
                     }
+                }
+            }
+        }
+        return results
+    }
+
+    private fun scanMediaStoreDownloads(
+        folder: ExploreFolder,
+        seenPaths: MutableSet<String>,
+        activeZipKeys: MutableSet<ZipScanCacheKey>
+    ): List<LocalArchiveEntry> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
+        val resolver = application.contentResolver
+        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Downloads._ID,
+            MediaStore.Downloads.DISPLAY_NAME,
+            MediaStore.Downloads.SIZE,
+            MediaStore.Downloads.DATE_MODIFIED,
+            MediaStore.Downloads.RELATIVE_PATH
+        )
+        val results = mutableListOf<LocalArchiveEntry>()
+        val sortOrder = "${MediaStore.Downloads.DATE_MODIFIED} DESC"
+        runCatching {
+            resolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Downloads.SIZE)
+                val modIdx = cursor.getColumnIndex(MediaStore.Downloads.DATE_MODIFIED)
+                val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+
+                while (cursor.moveToNext() && results.size < MAX_ENTRIES_PER_FOLDER) {
+                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else continue
+                    val type = classifyFileName(name) ?: continue
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                    val modSec = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                    val modMillis = modSec * 1000L
+                    val rawRel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else ""
+                    val subPath = rawRel
+                        .removePrefix("Download/")
+                        .removePrefix("Downloads/")
+                        .trim('/')
+
+                    val contentUri = ContentUris.withAppendedId(collection, id)
+                    val dedupKey = "ms:${subPath.lowercase()}/${name.lowercase()}:$size"
+                    if (!seenPaths.add(dedupKey)) continue
+
+                    if (type == LocalEntryType.ZIP) {
+                        val key = ZipScanCacheKey("ms:$contentUri", size, modMillis)
+                        activeZipKeys.add(key)
+                        val hasApk = zipApkPresenceCache.getOrPut(key) {
+                            ZipCentralDirectoryScanner.containsApkEntry(resolver, contentUri)
+                        }
+                        if (!hasApk) continue
+                    }
+
+                    results += LocalArchiveEntry(
+                        id = "ms:$contentUri",
+                        rawFileName = name,
+                        displayName = formatDisplayName(name, type),
+                        type = type,
+                        sizeBytes = size,
+                        lastModifiedMillis = modMillis,
+                        folderId = folder.id,
+                        folderLabel = folder.label,
+                        relativeSubPath = subPath,
+                        uriString = contentUri.toString(),
+                        isInLocalCache = false
+                    )
                 }
             }
         }
