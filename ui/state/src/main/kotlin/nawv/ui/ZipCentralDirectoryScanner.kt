@@ -109,6 +109,85 @@ object ZipCentralDirectoryScanner {
         return false
     }
 
+    data class ZipApkEntryInfo(
+        val entryName: String,
+        val leafName: String,
+        val uncompressedSizeBytes: Long
+    )
+
+    /**
+     * Lists all safe `.apk` entries inside [zipFile] by reading only the Central Directory.
+     */
+    fun listApkEntries(zipFile: File): List<ZipApkEntryInfo> {
+        if (!zipFile.isFile || !zipFile.canRead()) return emptyList()
+        return runCatching {
+            RandomAccessFile(zipFile, "r").use { raf ->
+                listApkEntries(raf.channel)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun listApkEntries(channel: FileChannel): List<ZipApkEntryInfo> {
+        val fileSize = channel.size()
+        if (fileSize < EOCD_MIN_SIZE.toLong()) return emptyList()
+
+        val cdInfo = readCentralDirectoryLocation(channel, fileSize) ?: return emptyList()
+        if (cdInfo.totalEntries <= 0L || cdInfo.cdSize < CD_FILE_HEADER_SIZE.toLong()) {
+            return emptyList()
+        }
+
+        val reader = BufferedChannelReader(channel, cdInfo.cdOffset, cdInfo.cdSize)
+        val header = ByteArray(CD_FILE_HEADER_SIZE)
+        var nameBuf = ByteArray(256)
+        var entriesSeen = 0L
+        val results = mutableListOf<ZipApkEntryInfo>()
+
+        while (entriesSeen < cdInfo.totalEntries && reader.remaining >= CD_FILE_HEADER_SIZE.toLong()) {
+            if (!reader.readExactly(header, CD_FILE_HEADER_SIZE)) break
+            if (readIntLE(header, 0) != CD_FILE_HEADER_SIGNATURE) break
+
+            val generalPurposeFlag = readU16LE(header, 8)
+            val uncompressedSize = readU32LE(header, 24)
+            val nameLen = readU16LE(header, 28)
+            val extraLen = readU16LE(header, 30)
+            val commentLen = readU16LE(header, 32)
+
+            val varLen = nameLen.toLong() + extraLen.toLong() + commentLen.toLong()
+            if (varLen > reader.remaining) break
+
+            if (nameLen > 0) {
+                if (nameLen > nameBuf.size) {
+                    nameBuf = ByteArray(nameLen)
+                }
+                if (!reader.readExactly(nameBuf, nameLen)) break
+                val charset = if ((generalPurposeFlag and FLAG_UTF8) != 0) {
+                    StandardCharsets.UTF_8
+                } else {
+                    StandardCharsets.ISO_8859_1
+                }
+                val entryName = String(nameBuf, 0, nameLen, charset)
+                if (isValidApkEntryName(entryName)) {
+                    val leaf = sanitizeZipEntryLeaf(entryName)
+                    if (leaf != null) {
+                        results.add(
+                            ZipApkEntryInfo(
+                                entryName = entryName,
+                                leafName = leaf,
+                                uncompressedSizeBytes = uncompressedSize
+                            )
+                        )
+                    }
+                }
+            }
+
+            val skipBytes = extraLen.toLong() + commentLen.toLong()
+            if (!reader.skip(skipBytes)) break
+            entriesSeen++
+        }
+
+        return results.sortedBy { it.leafName.lowercase() }
+    }
+
     internal fun isValidApkEntryName(entryName: String): Boolean {
         if (entryName.endsWith('/') || entryName.endsWith('\\')) return false
         val safeLeaf = sanitizeZipEntryLeaf(entryName) ?: return false

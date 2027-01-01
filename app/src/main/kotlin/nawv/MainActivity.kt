@@ -67,6 +67,7 @@ import nawv.ui.components.WarmTabHost
 import nawv.ui.screens.BringYourOwnApkDrawer
 import nawv.ui.screens.DetectedKeyBackupCard
 import nawv.ui.screens.ExploreScreen
+import nawv.ui.screens.GitHubArtifactPickerSheet
 import nawv.ui.screens.GitHubPatDrawer
 import nawv.ui.screens.ImportScreen
 import nawv.ui.screens.InstallPermissionGuideScreen
@@ -76,6 +77,7 @@ import nawv.ui.screens.KeystoreBackupDrawer
 import nawv.ui.screens.RestoreKeyBackupDialog
 import nawv.ui.screens.SecretsDrawer
 import nawv.ui.screens.StartupPermissionsScreen
+import nawv.ui.screens.ZipApkPickerSheet
 import nawv.ui.theme.LocalGitHubColors
 import nawv.ui.theme.NawvTheme
 
@@ -195,6 +197,9 @@ private fun NawvApp(
     val byoApkState by viewModel.byoApk.uiState.collectAsStateWithLifecycle()
     val explorerState by viewModel.localExplorer.uiState.collectAsStateWithLifecycle()
     val remoteDownloadState by viewModel.remoteDownloadState.collectAsStateWithLifecycle()
+    val importTaskState by viewModel.importTaskState.collectAsStateWithLifecycle()
+    val artifactPickerState by viewModel.artifactPickerState.collectAsStateWithLifecycle()
+    val zipApkPickerState by viewModel.zipApkPickerState.collectAsStateWithLifecycle()
     val prefilledImportUrl by viewModel.prefilledImportUrl.collectAsStateWithLifecycle()
     val gitHubImportState by viewModel.gitHubImportState.collectAsStateWithLifecycle()
     val pendingRedownload by viewModel.pendingRedownload.collectAsStateWithLifecycle()
@@ -311,6 +316,23 @@ private fun NawvApp(
                 onNotify = viewModel::showToast,
                 onDismiss = viewModel.gitHubPat::dismissDrawer
             )
+        }
+
+        if (rootGate == RootGate.MAIN) {
+            artifactPickerState?.let { picker ->
+                GitHubArtifactPickerSheet(
+                    state = picker,
+                    onSelectArtifact = viewModel::downloadGitHubArtifact,
+                    onDismiss = viewModel::dismissArtifactPicker
+                )
+            }
+            zipApkPickerState?.let { picker ->
+                ZipApkPickerSheet(
+                    state = picker,
+                    onSelectEntry = viewModel::selectZipApkEntry,
+                    onDismiss = viewModel::dismissZipApkPicker
+                )
+            }
         }
 
         if (rootGate == RootGate.MAIN && byoApkState.isOpen) {
@@ -571,6 +593,7 @@ private fun NawvApp(
                                                     ImportScreen(
                                                         isExtractingZip = explorerState.isImportingZip,
                                                         remoteDownload = remoteDownloadState,
+                                                        importTask = importTaskState,
                                                         prefilledUrl = prefilledImportUrl,
                                                         savedGitHubRepos = settings.savedGitHubRepos,
                                                         gitHubImportState = gitHubImportState,
@@ -586,7 +609,7 @@ private fun NawvApp(
                                                         onDismissRedownload = viewModel::dismissPendingRedownload,
                                                         onConsumePrefilledUrl = viewModel::consumePrefilledImportUrl,
                                                         onPickLocalApk = { uri ->
-                                                            viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = false)
+                                                            viewModel.byoApk.loadApkFromUri(uri, deleteSourceAfterSign = false, openDrawer = true)
                                                         },
                                                         onImportZipFile = { zipFile, onError ->
                                                             viewModel.localExplorer.importZipFromFile(
@@ -602,6 +625,9 @@ private fun NawvApp(
                                                         },
                                                         onOpenNawvUrl = viewModel::handleNawvUrl,
                                                         onAddAndDownloadGitHubRepo = viewModel::addAndDownloadGitHubRepo,
+                                                        onFetchGitHubActions = { target, onError ->
+                                                            viewModel.fetchAndDownloadGitHubArtifacts(target = target, onError = onError)
+                                                        },
                                                         onDownloadLatestGitHubRepo = { repo ->
                                                             viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = false)
                                                         },
@@ -609,6 +635,7 @@ private fun NawvApp(
                                                         onPickGitHubAssets = { repo ->
                                                             viewModel.refreshAndDownloadGitHubRepo(repo, showPickerOnly = true)
                                                         },
+                                                        onOpenGitHubArtifacts = viewModel::openArtifactsForRepo,
                                                         onCheckGitHubRepo = viewModel::checkSingleGitHubRepo,
                                                         onCheckAllGitHubRepos = { viewModel.checkAllTrackedReposNow(silent = false) },
                                                         onRemoveGitHubRepo = viewModel::removeSavedGitHubRepo,
@@ -616,6 +643,9 @@ private fun NawvApp(
                                                         onDismissGitHubAssetPicker = viewModel::dismissGitHubAssetPicker,
                                                         onClearGitHubError = viewModel::clearGitHubImportError,
                                                         onCancelRemoteDownload = viewModel::cancelRemoteDownload,
+                                                        onInstallReadyTask = viewModel::installReadyImportTask,
+                                                        onPatchApkPath = viewModel::openPatchDrawerForPath,
+                                                        onDismissImportTask = viewModel::dismissImportTask,
                                                         onOpenGitHubPatDrawer = viewModel.gitHubPat::openDrawer,
                                                         onNotify = viewModel::showToast
                                                     )

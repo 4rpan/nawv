@@ -614,12 +614,14 @@ class LocalExplorerController(
                         staged
                     }
                 }
-                installManager.installApk(targetFile, expectedPackageName = entry.packageName.orEmpty())
+                installManager.installApk(
+                    apkFile = targetFile,
+                    expectedPackageName = entry.packageName.orEmpty(),
+                    displayLabel = entry.displayName
+                )
             }
             _uiState.update { it.copy(installingIds = it.installingIds - entry.id) }
-            outcome.onSuccess {
-                onShowToast("Installing ${entry.displayName}")
-            }.onFailure { err ->
+            outcome.onFailure { err ->
                 val msg = err.message ?: "Could not start installer."
                 _uiState.update { it.copy(errorMessage = msg) }
                 onShowToast(msg)

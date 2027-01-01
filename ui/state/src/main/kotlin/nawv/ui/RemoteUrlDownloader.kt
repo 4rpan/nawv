@@ -141,12 +141,17 @@ object RemoteUrlDownloader {
                 conn.setRequestProperty("User-Agent", "nawv-android-installer/1.0")
                 val isGitHubApiAsset = currentUrl.protocol.equals("https", ignoreCase = true) &&
                     currentUrl.host.equals("api.github.com", ignoreCase = true)
+                val isGitHubArtifactZip = isGitHubApiAsset &&
+                    currentUrl.path.orEmpty().contains("/actions/artifacts/", ignoreCase = true)
                 val isGitHubWebHost = currentUrl.protocol.equals("https", ignoreCase = true) &&
                     (currentUrl.host.equals("github.com", ignoreCase = true) ||
                         currentUrl.host.equals("www.github.com", ignoreCase = true))
                 if (isGitHubApiAsset && cleanToken != null) {
                     conn.setRequestProperty("Authorization", "Bearer $cleanToken")
-                    conn.setRequestProperty("Accept", "application/octet-stream")
+                    conn.setRequestProperty(
+                        "Accept",
+                        if (isGitHubArtifactZip) "application/vnd.github+json" else "application/octet-stream"
+                    )
                     conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
                 } else {
                     if (isGitHubWebHost && cleanToken != null) {

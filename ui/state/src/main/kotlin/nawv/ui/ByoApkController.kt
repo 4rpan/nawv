@@ -181,11 +181,15 @@ class ByoApkController(
         _uiState.update { it.copy(customIconPngBytes = null, errorMessage = null, errorReport = null) }
     }
 
-    fun loadApkFromUri(uri: Uri, deleteSourceAfterSign: Boolean = false) {
+    fun loadApkFromUri(
+        uri: Uri,
+        deleteSourceAfterSign: Boolean = false,
+        openDrawer: Boolean = true
+    ) {
         scope.launch {
             _uiState.update {
                 it.copy(
-                    isOpen = true,
+                    isOpen = openDrawer || it.isOpen,
                     isInspecting = true,
                     errorMessage = null,
                     errorReport = null,
@@ -258,7 +262,7 @@ class ByoApkController(
                     val installedInfo = lookupInstalledInfo(packageName)
 
                     ByoApkUiState(
-                        isOpen = true,
+                        isOpen = openDrawer || _uiState.value.isOpen,
                         isInspecting = false,
                         apkFilePath = targetFile.absolutePath,
                         sourceUriString = uri.toString(),
@@ -317,7 +321,7 @@ class ByoApkController(
                 withContext(Dispatchers.IO) {
                     ByoApkPatcher.normalizeCustomIconStream(
                         openStream = { application.contentResolver.openInputStream(uri) },
-                        sizePx = 192
+                        sizePx = 512
                     ) ?: throw IllegalStateException("Selected file is not a valid image.")
                 }
             }
@@ -407,7 +411,16 @@ class ByoApkController(
                         )
                     )
                     finalApkFile = report.outputApk
-                    notePrefix = "Saved to Cache/${outputFile.name}"
+                    val requestedMetadataEdit =
+                        state.editedAppName.trim() != state.originalAppName.trim() ||
+                            state.editedApplicationId.trim() != state.originalPackageName.trim() ||
+                            state.editedVersionName.trim() != state.originalVersionName.trim() ||
+                            versionCode != state.originalVersionCode
+                    notePrefix = if (requestedMetadataEdit && !report.manifestPatched) {
+                        "Signed to Cache/${outputFile.name} (warning: manifest metadata could not be patched)"
+                    } else {
+                        report.note.ifBlank { "Saved to Cache/${outputFile.name}" }
+                    }
                 }
 
                 var deletedSource = false
@@ -437,9 +450,44 @@ class ByoApkController(
                 val parsedOut = installManager.readApkMetadata(finalApkFile)
                 val targetPkg = parsedOut?.packageName?.ifBlank { state.editedApplicationId.trim() }
                     ?: state.editedApplicationId.trim()
-                installManager.installApk(finalApkFile, targetPkg)
+                val actualLabel = runCatching {
+                    val pm = application.packageManager
+                    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageArchiveInfo(
+                            finalApkFile.absolutePath,
+                            PackageManager.PackageInfoFlags.of(0L)
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageArchiveInfo(finalApkFile.absolutePath, 0)
+                    }
+                    info?.applicationInfo?.let { ai ->
+                        ai.sourceDir = finalApkFile.absolutePath
+                        ai.publicSourceDir = finalApkFile.absolutePath
+                        ai.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
+                    }
+                }.getOrNull()
+                val verifySuffix = if (state.editedApplicationId.trim() != state.originalPackageName.trim() &&
+                    parsedOut != null &&
+                    !parsedOut.packageName.equals(state.editedApplicationId.trim(), ignoreCase = true)
+                ) {
+                    " · Note: system read package as ${parsedOut.packageName}"
+                } else if (actualLabel != null &&
+                    state.editedAppName.trim() != state.originalAppName.trim() &&
+                    actualLabel != state.editedAppName.trim()
+                ) {
+                    " · Note: system read label as $actualLabel"
+                } else {
+                    ""
+                }
+                val displayLabel = actualLabel ?: state.editedAppName.trim().ifBlank { state.originalAppName.trim() }
+                installManager.installApk(
+                    apkFile = finalApkFile,
+                    expectedPackageName = targetPkg,
+                    displayLabel = displayLabel
+                )
                 val suffix = if (deletedSource) " · Unsigned source deleted" else ""
-                "$notePrefix$suffix"
+                "$notePrefix$verifySuffix$suffix"
             }
 
             outcome.onSuccess { note ->
@@ -498,7 +546,7 @@ class ByoApkController(
         return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
     }
 
-    private fun drawableToPngBytes(drawable: Drawable, sizePx: Int = 192): ByteArray? = runCatching {
+    private fun drawableToPngBytes(drawable: Drawable, sizePx: Int = 512): ByteArray? = runCatching {
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         drawable.setBounds(0, 0, sizePx, sizePx)

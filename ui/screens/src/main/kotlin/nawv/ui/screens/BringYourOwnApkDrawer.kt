@@ -145,8 +145,8 @@ fun BringYourOwnApkDrawer(
                     ) {
                         Text(
                             text = when {
-                                state.hasApk && state.isOriginallySigned && !state.shouldResign -> "Signed APK"
-                                else -> "Sign & Install"
+                                state.hasApk && state.isOriginallySigned && !state.shouldResign -> "Patch & Sign"
+                                else -> "Patch & Sign"
                             },
                             style = MaterialTheme.typography.titleLarge.copy(
                                 fontWeight = FontWeight.Bold,
@@ -172,12 +172,12 @@ fun BringYourOwnApkDrawer(
                     Text(
                         text = when {
                             state.hasApk && state.isAlreadyInstalled && !state.isUpdateAvailable ->
-                                "Installed v${state.installedVersionName} · Ready to open"
+                                "Installed v${state.installedVersionName} · Edit icon, ID or version"
                             state.hasApk && state.isUpdateAvailable ->
                                 "Update available (v${state.installedVersionName} → v${state.editedVersionName})"
                             state.hasApk && state.isOriginallySigned && !state.shouldResign ->
-                                "Already signed · ready to install directly"
-                            else -> "V3 signing · saves to Cache & installs"
+                                "Signed APK · edit icon, ID or version to patch"
+                            else -> "Edit name, icon, ID, version & V3 sign"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = gh.inkSecondary

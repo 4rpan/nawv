@@ -87,17 +87,20 @@ data class GitHubRepoRef(
 enum class GitHubPatTokenType(
     val label: String,
     val createUrl: String,
-    val summary: String
+    val summary: String,
+    val expirationHint: String
 ) {
     FINE_GRAINED(
         label = "Fine-grained",
-        createUrl = "https://github.com/settings/personal-access-tokens/new?name=nawv-apk-updater&description=Track+public+and+private+releases+in+nawv",
-        summary = "Recommended · Repository permissions: Contents (Read-only)"
+        createUrl = "https://github.com/settings/personal-access-tokens/new?name=nawv-apk-updater&description=Track+releases+and+CI+artifacts+in+nawv&expires_in=365&contents=read&actions=read",
+        summary = "Prefilled: 1 year · Contents & Actions (Read-only)",
+        expirationHint = "Prefilled to 1 year. Keep a long expiration (or extend to max) before clicking Generate token."
     ),
     CLASSIC(
         label = "Classic",
         createUrl = "https://github.com/settings/tokens/new?description=nawv-apk-updater&scopes=repo",
-        summary = "Classic scope: repo (private & public releases)"
+        summary = "Prefilled scope: repo (releases & CI artifacts)",
+        expirationHint = "GitHub can't prefill classic expiration — pick No expiration or 1 year before clicking Generate token."
     )
 }
 
@@ -134,6 +137,107 @@ data class GitHubLatestRelease(
     val htmlUrl: String,
     val assets: List<GitHubReleaseAsset>,
     val isPrivate: Boolean = false
+) {
+    val fullName: String get() = "$owner/$repo"
+}
+
+data class GitHubActionsUrlTarget(
+    val owner: String,
+    val repo: String,
+    val workflowRunId: Long? = null,
+    val artifactId: Long? = null,
+    val isApiZipUrl: Boolean = false
+) {
+    val repoRef: GitHubRepoRef get() = GitHubRepoRef(owner = owner, repo = repo)
+    val apiArtifactZipUrl: String?
+        get() = artifactId?.let {
+            "https://api.github.com/repos/$owner/$repo/actions/artifacts/$it/zip"
+        }
+
+    companion object {
+        private val WEB_ARTIFACT_REGEX = Regex(
+            """^https?://(?:www\.)?github\.com/([^/?#]+)/([^/?#]+)/actions/runs/(\d+)/artifacts/(\d+)(?:[/?#].*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val WEB_RUN_REGEX = Regex(
+            """^https?://(?:www\.)?github\.com/([^/?#]+)/([^/?#]+)/actions/runs/(\d+)(?:[/?#].*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val WEB_ACTIONS_TAB_REGEX = Regex(
+            """^https?://(?:www\.)?github\.com/([^/?#]+)/([^/?#]+)/actions/?(?:[?#].*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val API_ARTIFACT_ZIP_REGEX = Regex(
+            """^https://api\.github\.com/repos/([^/?#]+)/([^/?#]+)/actions/artifacts/(\d+)/zip(?:[?#].*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun parse(raw: String): GitHubActionsUrlTarget? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            API_ARTIFACT_ZIP_REGEX.matchEntire(trimmed)?.let { m ->
+                val ref = GitHubRepoRef.create(m.groupValues[1], m.groupValues[2]) ?: return null
+                val artifactId = m.groupValues[3].toLongOrNull()?.takeIf { it > 0L } ?: return null
+                return GitHubActionsUrlTarget(
+                    owner = ref.owner,
+                    repo = ref.repo,
+                    artifactId = artifactId,
+                    isApiZipUrl = true
+                )
+            }
+            WEB_ARTIFACT_REGEX.matchEntire(trimmed)?.let { m ->
+                val ref = GitHubRepoRef.create(m.groupValues[1], m.groupValues[2]) ?: return null
+                val runId = m.groupValues[3].toLongOrNull()?.takeIf { it > 0L }
+                val artifactId = m.groupValues[4].toLongOrNull()?.takeIf { it > 0L } ?: return null
+                return GitHubActionsUrlTarget(
+                    owner = ref.owner,
+                    repo = ref.repo,
+                    workflowRunId = runId,
+                    artifactId = artifactId
+                )
+            }
+            WEB_RUN_REGEX.matchEntire(trimmed)?.let { m ->
+                val ref = GitHubRepoRef.create(m.groupValues[1], m.groupValues[2]) ?: return null
+                val runId = m.groupValues[3].toLongOrNull()?.takeIf { it > 0L } ?: return null
+                return GitHubActionsUrlTarget(
+                    owner = ref.owner,
+                    repo = ref.repo,
+                    workflowRunId = runId
+                )
+            }
+            WEB_ACTIONS_TAB_REGEX.matchEntire(trimmed)?.let { m ->
+                val ref = GitHubRepoRef.create(m.groupValues[1], m.groupValues[2]) ?: return null
+                return GitHubActionsUrlTarget(owner = ref.owner, repo = ref.repo)
+            }
+            return null
+        }
+    }
+}
+
+data class GitHubArtifact(
+    val id: Long,
+    val name: String,
+    val sizeBytes: Long,
+    val archiveDownloadUrl: String,
+    val expired: Boolean = false,
+    val createdAt: String = "",
+    val expiresAt: String = "",
+    val workflowRunId: Long? = null,
+    val headBranch: String = "",
+    val headSha: String = "",
+    val owner: String = "",
+    val repo: String = ""
+) {
+    val shortSha: String get() = headSha.take(7)
+    val displayZipName: String
+        get() = if (name.endsWith(".zip", ignoreCase = true)) name else "$name.zip"
+}
+
+data class GitHubArtifactsResult(
+    val owner: String,
+    val repo: String,
+    val artifacts: List<GitHubArtifact>,
+    val workflowRunId: Long? = null
 ) {
     val fullName: String get() = "$owner/$repo"
 }

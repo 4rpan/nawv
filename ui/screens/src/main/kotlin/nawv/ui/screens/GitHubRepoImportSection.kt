@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Schedule
@@ -61,6 +62,7 @@ import nawv.ui.AssetAbiCategory
 import nawv.ui.GitHubAssetResolution
 import nawv.ui.GitHubImportUiState
 import nawv.ui.GitHubReleaseClient
+import nawv.ui.ImportTaskState
 import nawv.ui.LocalArchiveEntry
 import nawv.ui.LocalEntryType
 import nawv.ui.components.GitHubPillBadge
@@ -71,6 +73,7 @@ import nawv.ui.theme.MonoDetailStyle
 internal fun SavedGitHubReposSection(
     savedRepos: List<SavedGitHubRepo>,
     gitHubState: GitHubImportUiState,
+    importTask: ImportTaskState = ImportTaskState(),
     isDownloading: Boolean,
     gitHubPatConnected: Boolean = false,
     gitHubUsername: String = "",
@@ -79,13 +82,19 @@ internal fun SavedGitHubReposSection(
     onDownloadLatest: (SavedGitHubRepo) -> Unit,
     onOpenDownloaded: (SavedGitHubRepo, LocalArchiveEntry?, String?) -> Unit = { repo, _, _ -> onDownloadLatest(repo) },
     onPickAssets: (SavedGitHubRepo) -> Unit,
+    onOpenArtifacts: (SavedGitHubRepo) -> Unit = {},
+    onOpenGitHubPatDrawer: () -> Unit = {},
+    onCancelTask: () -> Unit = {},
+    onInstallReadyTask: () -> Unit = {},
+    onPatchApkPath: (String) -> Unit = {},
+    onDismissTask: () -> Unit = {},
     onCheckRepo: (SavedGitHubRepo) -> Unit,
     onCheckAll: () -> Unit,
     onRemoveRepo: (owner: String, repo: String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val gh = LocalGitHubColors.current
-    val isBusy = isDownloading || gitHubState.isFetchingRelease
+    val isBusy = isDownloading || gitHubState.isFetchingRelease || importTask.isBusy
     val isCheckingAny = gitHubState.isCheckingTrackedRepos
 
     Column(
@@ -109,26 +118,92 @@ internal fun SavedGitHubReposSection(
                 )
                 Text(
                     text = if (gitHubPatConnected) {
-                        val who = if (gitHubUsername.isNotBlank()) " @$gitHubUsername" else ""
-                        "Auto-checks every 15m · GraphQL$who"
+                        "Auto-checks every 15m"
                     } else {
-                        "Auto-checks every 8h · 60 req/hr IP limit"
+                        "Auto-checks every 8h"
                     },
                     fontSize = 11.sp,
-                    color = if (gitHubPatConnected) gh.successFg.copy(alpha = 0.85f) else gh.inkMuted.copy(alpha = 0.78f)
+                    color = if (gitHubPatConnected) gh.inkMuted else gh.inkMuted.copy(alpha = 0.78f)
                 )
             }
-            RepoPillButton(
-                text = if (isCheckingAny) "Checking…" else "Check all",
-                enabled = !isCheckingAny && !isBusy,
-                textColor = if (isCheckingAny) gh.accentBright else gh.inkPrimary,
-                containerColor = if (isCheckingAny) gh.accentTint else gh.surfaceSubtle,
-                borderColor = if (isCheckingAny) gh.accent.copy(alpha = 0.4f) else gh.border,
-                fontWeight = FontWeight.Medium,
-                onClick = onCheckAll,
-                horizontalPadding = 12.dp,
-                testTag = "github_check_all_button"
-            )
+            if (savedRepos.isNotEmpty()) {
+                RepoPillButton(
+                    text = if (isCheckingAny) "Checking…" else "Check all",
+                    enabled = !isCheckingAny && !isBusy,
+                    textColor = if (isCheckingAny) gh.accentBright else gh.inkPrimary,
+                    containerColor = if (isCheckingAny) gh.accentTint else gh.surfaceSubtle,
+                    borderColor = if (isCheckingAny) gh.accent.copy(alpha = 0.4f) else gh.border,
+                    fontWeight = FontWeight.Medium,
+                    onClick = onCheckAll,
+                    horizontalPadding = 12.dp,
+                    testTag = "github_check_all_button"
+                )
+            }
+        }
+
+        if (!gitHubPatConnected) {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = gh.surfaceCard,
+                border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onOpenGitHubPatDrawer() }
+                    .testTag("import_github_pat_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(gh.accentTint),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Key,
+                            contentDescription = null,
+                            tint = gh.accentBright,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Connect GitHub token",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = gh.inkPrimary
+                        )
+                        Text(
+                            text = "Faster 15m checks, private repos & Actions artifacts.",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                            color = gh.inkSecondary
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = gh.accentTint,
+                        border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = "Setup",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = gh.accentBright,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
         }
 
         savedRepos.forEach { repo ->
@@ -169,13 +244,20 @@ internal fun SavedGitHubReposSection(
                     exactMatchedApk != null ||
                     hasDownloadedRecord
                 )
+            val repoTask = importTask.takeIf { it.isVisible && it.targetRepoKey == repo.storageKey }
+            val localPatchPath = (exactMatchedApk ?: matchedApk)?.filePath?.takeIf {
+                it.isNotBlank() && it.endsWith(".apk", ignoreCase = true) && File(it).exists()
+            }
             TrackedRepoCard(
                 repo = repo,
                 matchedApk = matchedApk,
+                repoTask = repoTask,
                 isLatestDownloaded = isLatestDownloaded,
                 isFetching = isThisFetching,
                 isChecking = isThisChecking,
                 isAnyBusy = isBusy,
+                showArtifactsButton = gitHubPatConnected,
+                localPatchPath = localPatchPath,
                 onPrimaryAction = { knownPkg ->
                     when {
                         repo.lastTagName.isBlank() -> onCheckRepo(repo)
@@ -185,6 +267,11 @@ internal fun SavedGitHubReposSection(
                 },
                 onCheck = { onCheckRepo(repo) },
                 onPickFiles = { onPickAssets(repo) },
+                onOpenArtifacts = { onOpenArtifacts(repo) },
+                onCancelTask = onCancelTask,
+                onInstallReadyTask = onInstallReadyTask,
+                onPatchApkPath = onPatchApkPath,
+                onDismissTask = onDismissTask,
                 onRemove = { onRemoveRepo(repo.owner, repo.repo) }
             )
         }
@@ -196,13 +283,21 @@ internal fun SavedGitHubReposSection(
 private fun TrackedRepoCard(
     repo: SavedGitHubRepo,
     matchedApk: LocalArchiveEntry?,
+    repoTask: ImportTaskState?,
     isLatestDownloaded: Boolean,
     isFetching: Boolean,
     isChecking: Boolean,
     isAnyBusy: Boolean,
+    showArtifactsButton: Boolean,
+    localPatchPath: String?,
     onPrimaryAction: (knownPackageName: String?) -> Unit,
     onCheck: () -> Unit,
     onPickFiles: () -> Unit,
+    onOpenArtifacts: () -> Unit,
+    onCancelTask: () -> Unit,
+    onInstallReadyTask: () -> Unit,
+    onPatchApkPath: (String) -> Unit,
+    onDismissTask: () -> Unit,
     onRemove: () -> Unit
 ) {
     val gh = LocalGitHubColors.current
@@ -496,6 +591,17 @@ private fun TrackedRepoCard(
                 }
             }
 
+            if (repoTask != null) {
+                InlineImportTaskCard(
+                    task = repoTask,
+                    onCancel = onCancelTask,
+                    onInstall = onInstallReadyTask,
+                    onPatch = onPatchApkPath,
+                    onDismiss = onDismissTask,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                )
+            }
+
             HorizontalDivider(thickness = 0.75.dp, color = gh.border)
 
             // Bottom action bar: self-explanatory pill text buttons
@@ -568,6 +674,32 @@ private fun TrackedRepoCard(
                         onClick = onPickFiles,
                         testTag = "github_pick_asset_${repo.owner}_${repo.repo}"
                     )
+                    if (showArtifactsButton) {
+                        RepoPillButton(
+                            text = "CI",
+                            enabled = !isAnyBusy,
+                            textColor = if (isAnyBusy) gh.inkMuted else gh.inkSecondary,
+                            containerColor = gh.surfaceSubtle,
+                            borderColor = gh.border,
+                            fontWeight = FontWeight.Medium,
+                            horizontalPadding = 10.dp,
+                            onClick = onOpenArtifacts,
+                            testTag = "github_artifacts_${repo.owner}_${repo.repo}"
+                        )
+                    }
+                    if (!localPatchPath.isNullOrBlank()) {
+                        RepoPillButton(
+                            text = "Patch",
+                            enabled = !isAnyBusy,
+                            textColor = if (isAnyBusy) gh.inkMuted else gh.inkSecondary,
+                            containerColor = gh.surfaceSubtle,
+                            borderColor = gh.border,
+                            fontWeight = FontWeight.Medium,
+                            horizontalPadding = 10.dp,
+                            onClick = { onPatchApkPath(localPatchPath) },
+                            testTag = "github_patch_${repo.owner}_${repo.repo}"
+                        )
+                    }
                 }
 
                 RepoPillButton(

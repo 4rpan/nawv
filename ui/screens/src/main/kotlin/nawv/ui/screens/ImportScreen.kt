@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileOpen
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -66,11 +65,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import nawv.data.local.DownloadedFileRecord
 import nawv.data.model.ErrorReport
+import nawv.data.model.GitHubActionsUrlTarget
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.GitHubRepoRef
 import nawv.data.model.SavedGitHubRepo
 import nawv.ui.GitHubImportUiState
+import nawv.ui.ImportTaskPhase
+import nawv.ui.ImportTaskState
 import nawv.ui.LocalArchiveEntry
 import nawv.ui.NawvDeepLink
 import nawv.ui.NawvDeepLinkParser
@@ -100,6 +102,7 @@ private enum class ImportProtocol {
     NAWV,
     HTTP,
     GITHUB_REPO,
+    GITHUB_ACTIONS,
     UNIMPLEMENTED
 }
 
@@ -107,7 +110,8 @@ private data class ParsedImportLink(
     val protocol: ImportProtocol,
     val resolvedUrl: String,
     val badgeLabel: String,
-    val gitHubRepoRef: GitHubRepoRef? = null
+    val gitHubRepoRef: GitHubRepoRef? = null,
+    val gitHubActionsTarget: GitHubActionsUrlTarget? = null
 )
 
 private fun isDirectGitHubAssetUrl(rawUrl: String): Boolean {
@@ -197,22 +201,38 @@ private fun parseImportLink(
             }
             ParsedImportLink(ImportProtocol.NAWV, fullUrl, label)
         }
-        lower.startsWith("https://github.com/") || lower.startsWith("http://github.com/") -> {
-            val directAsset = isDirectGitHubAssetUrl(fullUrl)
-            val repoRef = if (!directAsset) GitHubRepoRef.parseFromText(fullUrl) else null
-            if (repoRef != null) {
+        lower.startsWith("https://github.com/") || lower.startsWith("http://github.com/") ||
+            lower.startsWith("https://api.github.com/") -> {
+            val actionsTarget = GitHubActionsUrlTarget.parse(fullUrl)
+            if (actionsTarget != null) {
                 ParsedImportLink(
-                    protocol = ImportProtocol.GITHUB_REPO,
+                    protocol = ImportProtocol.GITHUB_ACTIONS,
                     resolvedUrl = fullUrl,
-                    badgeLabel = "GITHUB · ${repoRef.fullName}",
-                    gitHubRepoRef = repoRef
+                    badgeLabel = if (actionsTarget.artifactId != null) {
+                        "GITHUB · ARTIFACT"
+                    } else {
+                        "GITHUB · ACTIONS"
+                    },
+                    gitHubRepoRef = actionsTarget.repoRef,
+                    gitHubActionsTarget = actionsTarget
                 )
             } else {
-                ParsedImportLink(
-                    protocol = ImportProtocol.HTTP,
-                    resolvedUrl = fullUrl,
-                    badgeLabel = if (directAsset) "GITHUB · ASSET" else "GITHUB"
-                )
+                val directAsset = isDirectGitHubAssetUrl(fullUrl)
+                val repoRef = if (!directAsset) GitHubRepoRef.parseFromText(fullUrl) else null
+                if (repoRef != null) {
+                    ParsedImportLink(
+                        protocol = ImportProtocol.GITHUB_REPO,
+                        resolvedUrl = fullUrl,
+                        badgeLabel = "GITHUB · ${repoRef.fullName}",
+                        gitHubRepoRef = repoRef
+                    )
+                } else {
+                    ParsedImportLink(
+                        protocol = ImportProtocol.HTTP,
+                        resolvedUrl = fullUrl,
+                        badgeLabel = if (directAsset) "GITHUB · ASSET" else "GITHUB"
+                    )
+                }
             }
         }
         lower.startsWith("https://") -> ParsedImportLink(ImportProtocol.HTTP, fullUrl, "HTTPS")
@@ -227,6 +247,7 @@ private fun parseImportLink(
 fun ImportScreen(
     isExtractingZip: Boolean = false,
     remoteDownload: RemoteDownloadUiState = RemoteDownloadUiState(),
+    importTask: ImportTaskState = ImportTaskState(),
     prefilledUrl: String? = null,
     savedGitHubRepos: List<SavedGitHubRepo> = emptyList(),
     gitHubImportState: GitHubImportUiState = GitHubImportUiState(),
@@ -246,11 +267,13 @@ fun ImportScreen(
     onDownloadRemoteUrl: (url: String, onError: (String) -> Unit) -> Unit = { _, _ -> },
     onOpenNawvUrl: (url: String, onError: (String) -> Unit) -> Unit = { _, _ -> },
     onAddAndDownloadGitHubRepo: (owner: String, repo: String, onError: (String) -> Unit) -> Unit = { _, _, _ -> },
+    onFetchGitHubActions: (target: GitHubActionsUrlTarget, onError: (String) -> Unit) -> Unit = { _, _ -> },
     onDownloadLatestGitHubRepo: (SavedGitHubRepo) -> Unit = {},
     onOpenDownloadedGitHubRepo: (SavedGitHubRepo, LocalArchiveEntry?, String?) -> Unit = { repo, _, _ ->
         onDownloadLatestGitHubRepo(repo)
     },
     onPickGitHubAssets: (SavedGitHubRepo) -> Unit = {},
+    onOpenGitHubArtifacts: (SavedGitHubRepo) -> Unit = {},
     onCheckGitHubRepo: (SavedGitHubRepo) -> Unit = {},
     onCheckAllGitHubRepos: () -> Unit = {},
     onRemoveGitHubRepo: (owner: String, repo: String) -> Unit = { _, _ -> },
@@ -258,6 +281,9 @@ fun ImportScreen(
     onDismissGitHubAssetPicker: () -> Unit = {},
     onClearGitHubError: () -> Unit = {},
     onCancelRemoteDownload: () -> Unit = {},
+    onInstallReadyTask: () -> Unit = {},
+    onPatchApkPath: (String) -> Unit = {},
+    onDismissImportTask: () -> Unit = {},
     onOpenGitHubPatDrawer: () -> Unit = {},
     onNotify: (String) -> Unit
 ) {
@@ -277,7 +303,7 @@ fun ImportScreen(
     }
     val isNawvLink = parsedLink.protocol == ImportProtocol.NAWV
     val isUnimplemented = parsedLink.protocol == ImportProtocol.UNIMPLEMENTED
-    val isBusy = isExtractingZip || remoteDownload.isDownloading || gitHubImportState.isFetchingRelease
+    val isBusy = isExtractingZip || remoteDownload.isDownloading || gitHubImportState.isFetchingRelease || importTask.isBusy
     val activeError = inlineError ?: gitHubImportState.errorMessage
 
     val selectPrefix: (LinkPrefix) -> Unit = { next ->
@@ -364,6 +390,18 @@ fun ImportScreen(
                     }
                 } else {
                     val msg = "Enter a valid GitHub repository (owner/repo)."
+                    inlineError = msg
+                    onNotify(msg)
+                }
+            }
+            ImportProtocol.GITHUB_ACTIONS -> {
+                val target = parsedLink.gitHubActionsTarget
+                if (target != null) {
+                    onFetchGitHubActions(target) { errMsg ->
+                        inlineError = errMsg
+                    }
+                } else {
+                    val msg = "Enter a valid GitHub Actions link."
                     inlineError = msg
                     onNotify(msg)
                 }
@@ -534,7 +572,7 @@ fun ImportScreen(
                     color = gh.inkPrimary
                 )
                 Text(
-                    text = "Opens in Sign & Install drawer",
+                    text = "Patch icon, ID, version & sign",
                     style = MaterialTheme.typography.bodySmall,
                     color = gh.inkMuted
                 )
@@ -676,203 +714,29 @@ fun ImportScreen(
                     .testTag("import_url_input")
             )
 
-            AnimatedVisibility(
-                visible = selectedPrefix == LinkPrefix.GITHUB ||
-                    parsedLink.protocol == ImportProtocol.GITHUB_REPO
-            ) {
-                Text(
-                    text = if (gitHubPatConnected) {
-                        "Tip: Any GitHub URL (public or private) is automatically added to your tracking list."
-                    } else {
-                        "Tip: Any GitHub URL or owner/repo is automatically added to your tracking list."
-                    },
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                    color = gh.inkSecondary,
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp)
-                        .testTag("import_github_tip")
+            // Inline import progress / ready card for direct URLs or tasks without a tracked repo card
+            val matchingRepoExists = importTask.targetRepoKey != null &&
+                savedGitHubRepos.any { it.storageKey == importTask.targetRepoKey }
+            val showTopImportCard = importTask.isVisible && !matchingRepoExists
+            AnimatedVisibility(visible = showTopImportCard || (!importTask.isVisible && remoteDownload.isDownloading)) {
+                val effectiveTask = if (importTask.isVisible) {
+                    importTask
+                } else {
+                    ImportTaskState(
+                        phase = ImportTaskPhase.DOWNLOADING,
+                        fileName = remoteDownload.fileName,
+                        bytesRead = remoteDownload.bytesRead,
+                        totalBytes = remoteDownload.totalBytes,
+                        statusText = "Downloading…"
+                    )
+                }
+                InlineImportTaskCard(
+                    task = effectiveTask,
+                    onCancel = onCancelRemoteDownload,
+                    onInstall = onInstallReadyTask,
+                    onPatch = onPatchApkPath,
+                    onDismiss = onDismissImportTask
                 )
-            }
-
-            // GitHub rate limit & GraphQL PAT prompt (or connected status pill)
-            if (!gitHubPatConnected) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = gh.surfaceCard,
-                    border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.35f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onOpenGitHubPatDrawer() }
-                        .testTag("import_github_pat_banner")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(gh.accentTint),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Key,
-                                contentDescription = null,
-                                tint = gh.accentBright,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                text = "GitHub limits 60 req/hr per IP",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = gh.inkPrimary
-                            )
-                            Text(
-                                text = "Set up a PAT to use optimized GraphQL API requests, private repos & 15m checks.",
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
-                                color = gh.inkSecondary
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = gh.accentTint,
-                            border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.45f))
-                        ) {
-                            Text(
-                                text = "Setup",
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = gh.accentBright,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                }
-            } else {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = gh.successTint.copy(alpha = 0.45f),
-                    border = BorderStroke(0.75.dp, gh.successFg.copy(alpha = 0.3f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onOpenGitHubPatDrawer() }
-                        .testTag("import_github_connected_banner")
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.VerifiedUser,
-                            contentDescription = null,
-                            tint = gh.successFg,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = buildString {
-                                append("GitHub connected")
-                                if (gitHubUsername.isNotBlank()) append(" as @$gitHubUsername")
-                                append(" · GraphQL")
-                                if (gitHubRateLimitRemaining >= 0 && gitHubRateLimitLimit > 0) {
-                                    append(" ($gitHubRateLimitRemaining/$gitHubRateLimitLimit)")
-                                }
-                            },
-                            style = MonoDetailStyle.copy(fontSize = 11.sp),
-                            color = gh.successFg,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-            }
-
-            // Active download progress card
-            AnimatedVisibility(visible = remoteDownload.isDownloading) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = gh.surfaceCard,
-                    border = BorderStroke(0.75.dp, gh.accent.copy(alpha = 0.4f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("import_download_progress_card")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 8.dp)
-                            ) {
-                                Text(
-                                    text = remoteDownload.fileName.ifBlank { "Downloading…" },
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = gh.inkPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val readText = Formatter.formatShortFileSize(context, remoteDownload.bytesRead)
-                                val sizeSummary = if (remoteDownload.totalBytes > 0L) {
-                                    val totalText = Formatter.formatShortFileSize(context, remoteDownload.totalBytes)
-                                    val pct = ((remoteDownload.progressFraction ?: 0f) * 100).toInt()
-                                    "$readText / $totalText · $pct%"
-                                } else {
-                                    readText
-                                }
-                                Text(
-                                    text = sizeSummary,
-                                    style = MonoDetailStyle.copy(fontSize = 11.sp),
-                                    color = gh.inkSecondary
-                                )
-                            }
-                            GitHubSecondaryButton(
-                                text = "Cancel",
-                                onClick = onCancelRemoteDownload,
-                                testTag = "import_cancel_download_button"
-                            )
-                        }
-                        val fraction = remoteDownload.progressFraction
-                        if (fraction != null) {
-                            LinearProgressIndicator(
-                                progress = { fraction },
-                                color = gh.accent,
-                                trackColor = gh.surfaceSubtle,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(4.dp)
-                            )
-                        } else {
-                            LinearProgressIndicator(
-                                color = gh.accent,
-                                trackColor = gh.surfaceSubtle,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(4.dp)
-                            )
-                        }
-                    }
-                }
             }
 
             AnimatedVisibility(visible = activeError != null) {
@@ -951,12 +815,13 @@ fun ImportScreen(
             }
         }
 
-        if (savedGitHubRepos.isNotEmpty()) {
+        if (savedGitHubRepos.isNotEmpty() || !gitHubPatConnected) {
             HorizontalDivider(thickness = 0.75.dp, color = gh.border)
             SavedGitHubReposSection(
                 savedRepos = savedGitHubRepos,
                 gitHubState = gitHubImportState,
-                isDownloading = remoteDownload.isDownloading || isExtractingZip,
+                importTask = importTask,
+                isDownloading = remoteDownload.isDownloading || isExtractingZip || importTask.isBusy,
                 gitHubPatConnected = gitHubPatConnected,
                 gitHubUsername = gitHubUsername,
                 exploreEntries = exploreEntries,
@@ -964,6 +829,12 @@ fun ImportScreen(
                 onDownloadLatest = onDownloadLatestGitHubRepo,
                 onOpenDownloaded = onOpenDownloadedGitHubRepo,
                 onPickAssets = onPickGitHubAssets,
+                onOpenArtifacts = onOpenGitHubArtifacts,
+                onOpenGitHubPatDrawer = onOpenGitHubPatDrawer,
+                onCancelTask = onCancelRemoteDownload,
+                onInstallReadyTask = onInstallReadyTask,
+                onPatchApkPath = onPatchApkPath,
+                onDismissTask = onDismissImportTask,
                 onCheckRepo = onCheckGitHubRepo,
                 onCheckAll = onCheckAllGitHubRepos,
                 onRemoveRepo = onRemoveGitHubRepo

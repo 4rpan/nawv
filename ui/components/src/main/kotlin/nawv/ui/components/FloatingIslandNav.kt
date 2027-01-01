@@ -87,14 +87,14 @@ private val NawvNavTabs = listOf(
         unselectedIcon = Icons.Outlined.FileDownload
     ),
     NavTabVisual(
-        tab = NawvHomeTab.SETTINGS,
-        selectedIcon = NawvIcons.HexagonSettings,
-        unselectedIcon = NawvIcons.HexagonSettings
-    ),
-    NavTabVisual(
         tab = NawvHomeTab.INSTALLED,
         selectedIcon = Icons.Filled.InstallMobile,
         unselectedIcon = Icons.Outlined.InstallMobile
+    ),
+    NavTabVisual(
+        tab = NawvHomeTab.SETTINGS,
+        selectedIcon = NawvIcons.HexagonSettings,
+        unselectedIcon = NawvIcons.HexagonSettings
     )
 )
 

@@ -384,7 +384,7 @@ fun InstallerSettingsScreen(
                         )
                         if (settings.gitHubPatConnected) {
                             GitHubPillBadge(
-                                text = "GraphQL",
+                                text = "Connected",
                                 textColor = gh.successFg,
                                 containerColor = gh.successTint,
                                 borderColor = gh.successFg.copy(alpha = 0.4f)
@@ -394,13 +394,13 @@ fun InstallerSettingsScreen(
                     Text(
                         text = if (settings.gitHubPatConnected) {
                             buildString {
-                                append("Private repos · Auto-checks every 15m")
+                                append("Private repos · CI artifacts · 15m checks")
                                 if (settings.gitHubRateLimitRemaining >= 0 && settings.gitHubRateLimitLimit > 0) {
                                     append(" · ${settings.gitHubRateLimitRemaining}/${settings.gitHubRateLimitLimit}")
                                 }
                             }
                         } else {
-                            "Bypass 60 req/hr limit · GraphQL, private repos & 15m checks"
+                            "Higher limits · private repos, CI artifacts & 15m checks"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (settings.gitHubPatConnected) gh.successFg else gh.inkMuted

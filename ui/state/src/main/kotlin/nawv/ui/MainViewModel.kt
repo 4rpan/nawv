@@ -15,6 +15,8 @@ import nawv.appops.PackageScope
 import nawv.data.local.DownloadedFileRecord
 import nawv.data.local.NawvSettings
 import nawv.data.local.SettingsDataStore
+import nawv.data.model.GitHubActionsUrlTarget
+import nawv.data.model.GitHubArtifact
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubReleaseAsset
 import nawv.data.model.GitHubRepoRef
@@ -26,11 +28,17 @@ import nawv.installer.ApkInstallManager
 import nawv.installer.InstallEventBus
 import nawv.installer.InstallSessionResult
 import nawv.signing.ApkSignManager
+import nawv.signing.ByoApkPatchConfig
+import nawv.signing.ByoApkPatcher
 import nawv.signing.KeystoreInfo
 import nawv.signing.SecretProtectionStatus
 import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.ZipFile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -119,6 +127,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingRedownload = MutableStateFlow<PendingRedownloadPrompt?>(null)
     val pendingRedownload: StateFlow<PendingRedownloadPrompt?> = _pendingRedownload.asStateFlow()
     private var pendingRedownloadOnError: ((String) -> Unit)? = null
+    private var pendingRedownloadRepoKey: String? = null
+    private var pendingRedownloadFromArtifact: Boolean = false
+
+    private val _importTaskState = MutableStateFlow(ImportTaskState())
+    val importTaskState: StateFlow<ImportTaskState> = _importTaskState.asStateFlow()
+    private var activePrepareJob: Job? = null
+
+    private val _artifactPickerState = MutableStateFlow<GitHubArtifactPickerState?>(null)
+    val artifactPickerState: StateFlow<GitHubArtifactPickerState?> = _artifactPickerState.asStateFlow()
+
+    private val _zipApkPickerState = MutableStateFlow<ZipApkPickerState?>(null)
+    val zipApkPickerState: StateFlow<ZipApkPickerState?> = _zipApkPickerState.asStateFlow()
 
     val byoApk: ByoApkController = ByoApkController(
         application = application,
@@ -187,13 +207,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun observeInstallResults() {
         viewModelScope.launch {
-            InstallEventBus.events.collect { result -> handleInstallSessionResult(result) }
+            nawv.installer.InstallNotificationHelper.ensureChannel(getApplication())
+            InstallEventBus.setForegroundListenerActive(true)
+            try {
+                InstallEventBus.events.collect { result -> handleInstallSessionResult(result) }
+            } finally {
+                InstallEventBus.setForegroundListenerActive(false)
+            }
         }
     }
 
     private suspend fun handleInstallSessionResult(result: InstallSessionResult) {
+        val label = result.displayLabel.ifBlank { result.packageName.ifBlank { "APK" } }
         when (result.status) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> Unit
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                _importTaskState.update { task ->
+                    if (task.phase == ImportTaskPhase.INSTALLING ||
+                        (task.phase == ImportTaskPhase.READY && result.packageName.isNotBlank() &&
+                            task.readyPackageName == result.packageName)
+                    ) {
+                        task.copy(
+                            phase = ImportTaskPhase.INSTALLING,
+                            statusText = "Confirm installation in system prompt…"
+                        )
+                    } else {
+                        task
+                    }
+                }
+            }
             PackageInstaller.STATUS_SUCCESS -> {
                 val installedPkg = result.packageName.trim()
                 if (installedPkg.isNotBlank()) {
@@ -202,9 +243,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 settingsStore.incrementSignedCount()
                 byoApk.refreshInstalledStatus()
                 localExplorer.refresh()
-                showToast("${installedPkg.ifBlank { "APK" }} installed")
+                _importTaskState.update { task ->
+                    if (task.phase == ImportTaskPhase.INSTALLING ||
+                        (installedPkg.isNotBlank() && task.readyPackageName == installedPkg && task.isVisible)
+                    ) {
+                        task.copy(
+                            phase = ImportTaskPhase.READY,
+                            statusText = "Installed"
+                        )
+                    } else {
+                        task
+                    }
+                }
+                showToast("$label installed")
+            }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                _importTaskState.update { task ->
+                    if (task.phase == ImportTaskPhase.INSTALLING) {
+                        task.copy(
+                            phase = ImportTaskPhase.READY,
+                            statusText = "Installation cancelled — tap Install to retry"
+                        )
+                    } else {
+                        task
+                    }
+                }
+                showToast("Installation cancelled")
             }
             else -> {
+                _importTaskState.update { task ->
+                    if (task.phase == ImportTaskPhase.INSTALLING) {
+                        task.copy(
+                            phase = ImportTaskPhase.ERROR,
+                            errorMessage = result.message,
+                            statusText = ""
+                        )
+                    } else {
+                        task
+                    }
+                }
                 showToast(result.message)
             }
         }
@@ -227,24 +304,99 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelRemoteDownload() {
         activeDownloadJob?.cancel()
         activeDownloadJob = null
+        activeGitHubFetchJob?.cancel()
+        activeGitHubFetchJob = null
+        activePrepareJob?.cancel()
+        activePrepareJob = null
         _remoteDownloadState.value = RemoteDownloadUiState()
+        _importTaskState.value = ImportTaskState()
+        _gitHubImportState.update { it.copy(isFetchingRelease = false, activeRepoKey = null) }
         showToast("Download cancelled")
+    }
+
+    fun dismissImportTask() {
+        if (_importTaskState.value.isBusy) return
+        _importTaskState.value = ImportTaskState()
+    }
+
+    fun dismissArtifactPicker() {
+        _artifactPickerState.value = null
+    }
+
+    fun dismissZipApkPicker() {
+        _zipApkPickerState.value = null
+    }
+
+    fun installReadyImportTask() {
+        val task = _importTaskState.value
+        val path = task.readyApkPath?.takeIf { it.isNotBlank() } ?: return
+        val file = File(path)
+        if (!file.exists() || !file.isFile) {
+            _importTaskState.update {
+                it.copy(phase = ImportTaskPhase.ERROR, errorMessage = "APK file is no longer available.")
+            }
+            return
+        }
+        if (!installManager.canRequestPackageInstalls()) {
+            openInstallPermissionGuide()
+            return
+        }
+        val label = task.readyAppName.ifBlank { task.title }.ifBlank { file.nameWithoutExtension }
+        _importTaskState.update {
+            it.copy(
+                phase = ImportTaskPhase.INSTALLING,
+                statusText = "Installing in background…",
+                errorMessage = null
+            )
+        }
+        viewModelScope.launch {
+            runCatching {
+                installManager.installApk(
+                    apkFile = file,
+                    expectedPackageName = task.readyPackageName,
+                    displayLabel = label
+                )
+            }.onFailure { err ->
+                val msg = err.message ?: "Could not launch installer."
+                _importTaskState.update {
+                    it.copy(phase = ImportTaskPhase.ERROR, errorMessage = msg, statusText = "")
+                }
+                showToast(msg)
+            }
+        }
+    }
+
+    fun openPatchDrawerForPath(filePath: String) {
+        val file = File(filePath)
+        if (!file.exists() || !file.isFile) {
+            showToast("APK file not found")
+            return
+        }
+        byoApk.loadApkFromUri(Uri.fromFile(file), deleteSourceAfterSign = false, openDrawer = true)
     }
 
     fun dismissPendingRedownload() {
         _pendingRedownload.value = null
         pendingRedownloadOnError = null
+        pendingRedownloadRepoKey = null
+        pendingRedownloadFromArtifact = false
     }
 
     fun confirmPendingRedownload() {
         val prompt = _pendingRedownload.value ?: return
         val onError = pendingRedownloadOnError ?: {}
+        val repoKey = pendingRedownloadRepoKey
+        val fromArtifact = pendingRedownloadFromArtifact
         _pendingRedownload.value = null
         pendingRedownloadOnError = null
+        pendingRedownloadRepoKey = null
+        pendingRedownloadFromArtifact = false
         downloadFromUrl(
             rawUrl = prompt.url,
             forceRedownload = true,
             expectedFileName = prompt.fileName,
+            targetRepoKey = repoKey,
+            isFromArtifact = fromArtifact,
             onError = onError
         )
     }
@@ -252,8 +404,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openExistingPendingDownload() {
         val prompt = _pendingRedownload.value ?: return
         val onError = pendingRedownloadOnError ?: {}
+        val repoKey = pendingRedownloadRepoKey
+        val fromArtifact = pendingRedownloadFromArtifact
         _pendingRedownload.value = null
         pendingRedownloadOnError = null
+        pendingRedownloadRepoKey = null
+        pendingRedownloadFromArtifact = false
         val file = File(prompt.existingFilePath)
         if (!file.exists() || !file.isFile) {
             showToast("File no longer exists — downloading again")
@@ -261,6 +417,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 rawUrl = prompt.url,
                 forceRedownload = true,
                 expectedFileName = prompt.fileName,
+                targetRepoKey = repoKey,
+                isFromArtifact = fromArtifact,
                 onError = onError
             )
             return
@@ -270,6 +428,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             displayName = prompt.fileName,
             kind = prompt.kind,
             isFreshDownload = false,
+            targetRepoKey = repoKey,
+            isFromArtifact = fromArtifact,
             onError = onError
         )
     }
@@ -278,6 +438,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rawUrl: String,
         forceRedownload: Boolean = false,
         expectedFileName: String? = null,
+        targetRepoKey: String? = null,
+        isFromArtifact: Boolean = false,
         onDownloaded: (() -> Unit)? = null,
         onError: (String) -> Unit = {}
     ) {
@@ -336,17 +498,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             if (duplicate != null) {
                 pendingRedownloadOnError = onError
+                pendingRedownloadRepoKey = targetRepoKey
+                pendingRedownloadFromArtifact = isFromArtifact
                 _pendingRedownload.value = duplicate
                 return
             }
         }
 
+        val initialName = expectedFileName?.takeIf { it.isNotBlank() }
+            ?: trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "Connecting…" }
         activeDownloadJob?.cancel()
         _remoteDownloadState.value = RemoteDownloadUiState(
             isDownloading = true,
             sourceUrl = trimmed,
-            fileName = expectedFileName?.takeIf { it.isNotBlank() }
-                ?: trimmed.substringAfterLast('/').substringBefore('?').ifBlank { "Connecting…" }
+            fileName = initialName
+        )
+        _importTaskState.value = ImportTaskState(
+            phase = ImportTaskPhase.DOWNLOADING,
+            targetRepoKey = targetRepoKey,
+            title = if (isFromArtifact) "Artifact build" else "Downloading",
+            fileName = initialName,
+            sourceUrl = trimmed,
+            statusText = "Connecting…",
+            isFromArtifact = isFromArtifact
         )
 
         activeDownloadJob = viewModelScope.launch {
@@ -366,6 +540,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 errorMessage = null
                             )
                         }
+                        _importTaskState.update {
+                            it.copy(
+                                phase = ImportTaskPhase.DOWNLOADING,
+                                fileName = name,
+                                bytesRead = bytesRead,
+                                totalBytes = totalBytes,
+                                statusText = if (isFromArtifact) "Downloading artifact…" else "Downloading…",
+                                errorMessage = null
+                            )
+                        }
                     }
                 )
             }
@@ -374,7 +558,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _remoteDownloadState.value = RemoteDownloadUiState()
                 when (outcome) {
                     is RemoteDownloadOutcome.AlreadyExists -> {
+                        _importTaskState.value = ImportTaskState()
                         pendingRedownloadOnError = onError
+                        pendingRedownloadRepoKey = targetRepoKey
+                        pendingRedownloadFromArtifact = isFromArtifact
                         _pendingRedownload.value = PendingRedownloadPrompt(
                             url = trimmed,
                             fileName = outcome.displayName,
@@ -398,6 +585,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             displayName = downloaded.displayName,
                             kind = downloaded.kind,
                             isFreshDownload = true,
+                            targetRepoKey = targetRepoKey,
+                            isFromArtifact = isFromArtifact,
                             onError = onError
                         )
                     }
@@ -406,6 +595,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (err is CancellationException) return@onFailure
                 val msg = err.message ?: "Download failed."
                 _remoteDownloadState.value = RemoteDownloadUiState(errorMessage = msg)
+                _importTaskState.update {
+                    it.copy(
+                        phase = ImportTaskPhase.ERROR,
+                        errorMessage = msg,
+                        statusText = ""
+                    )
+                }
                 onError(msg)
                 showToast(msg)
             }
@@ -464,29 +660,287 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         displayName: String,
         kind: RemoteDownloadKind,
         isFreshDownload: Boolean,
+        targetRepoKey: String? = null,
+        isFromArtifact: Boolean = false,
         onError: (String) -> Unit
     ) {
         when (kind) {
             RemoteDownloadKind.APK -> {
-                showToast(if (isFreshDownload) "Downloaded $displayName" else "Opening $displayName")
-                byoApk.loadApkFromUri(Uri.fromFile(file), deleteSourceAfterSign = false)
-                localExplorer.refresh()
+                prepareAndPromptInstall(
+                    apkFile = file,
+                    displayName = displayName,
+                    targetRepoKey = targetRepoKey,
+                    isFromArtifact = isFromArtifact,
+                    isFreshDownload = isFreshDownload,
+                    onError = onError
+                )
             }
             RemoteDownloadKind.ZIP -> {
-                showToast(
-                    if (isFreshDownload) "Downloaded $displayName — extracting…"
-                    else "Extracting $displayName…"
-                )
-                localExplorer.importZipFromFile(
+                inspectZipAndProceed(
                     zipFile = file,
-                    onError = { errMsg ->
-                        _remoteDownloadState.update { it.copy(errorMessage = errMsg) }
-                        onError(errMsg)
-                    },
-                    onSuccess = {
-                        selectHomeTab(NawvHomeTab.EXPLORE)
+                    displayName = displayName,
+                    targetRepoKey = targetRepoKey,
+                    isFromArtifact = isFromArtifact,
+                    onError = onError
+                )
+            }
+        }
+    }
+
+    private fun inspectZipAndProceed(
+        zipFile: File,
+        displayName: String,
+        targetRepoKey: String?,
+        isFromArtifact: Boolean,
+        onError: (String) -> Unit
+    ) {
+        activePrepareJob?.cancel()
+        _importTaskState.value = ImportTaskState(
+            phase = ImportTaskPhase.EXTRACTING,
+            targetRepoKey = targetRepoKey,
+            title = if (isFromArtifact) "Artifact build" else "Archive",
+            fileName = displayName,
+            statusText = "Inspecting archive…",
+            isFromArtifact = isFromArtifact
+        )
+        activePrepareJob = viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) {
+                ZipCentralDirectoryScanner.listApkEntries(zipFile)
+            }
+            if (entries.isEmpty()) {
+                val msg = "No .apk files found inside $displayName."
+                _importTaskState.update {
+                    it.copy(phase = ImportTaskPhase.ERROR, errorMessage = msg, statusText = "")
+                }
+                onError(msg)
+                showToast(msg)
+                return@launch
+            }
+
+            val resolution = GitHubReleaseClient.resolvePreferredZipEntry(
+                entries = entries,
+                supportedAbis = _uiState.value.deviceAbis
+            )
+            val chosen = resolution.preferredEntry
+            if (chosen != null && !resolution.isAmbiguous) {
+                extractZipEntryAndInstall(
+                    zipFile = zipFile,
+                    entry = chosen,
+                    targetRepoKey = targetRepoKey,
+                    isFromArtifact = isFromArtifact,
+                    onError = onError
+                )
+            } else {
+                // Ambiguous multi-APK archive: open chooser drawer for user to select.
+                _importTaskState.value = ImportTaskState()
+                _zipApkPickerState.value = ZipApkPickerState(
+                    zipFilePath = zipFile.absolutePath,
+                    zipDisplayName = displayName,
+                    entries = entries,
+                    reason = resolution.reason,
+                    targetRepoKey = targetRepoKey,
+                    isFromArtifact = isFromArtifact
+                )
+            }
+        }
+    }
+
+    fun selectZipApkEntry(entry: ZipCentralDirectoryScanner.ZipApkEntryInfo) {
+        val picker = _zipApkPickerState.value ?: return
+        _zipApkPickerState.value = null
+        val zipFile = File(picker.zipFilePath)
+        if (!zipFile.exists()) {
+            showToast("Archive file is no longer available")
+            return
+        }
+        extractZipEntryAndInstall(
+            zipFile = zipFile,
+            entry = entry,
+            targetRepoKey = picker.targetRepoKey,
+            isFromArtifact = picker.isFromArtifact,
+            onError = { msg -> _gitHubImportState.update { it.copy(errorMessage = msg) } }
+        )
+    }
+
+    private fun extractZipEntryAndInstall(
+        zipFile: File,
+        entry: ZipCentralDirectoryScanner.ZipApkEntryInfo,
+        targetRepoKey: String?,
+        isFromArtifact: Boolean,
+        onError: (String) -> Unit
+    ) {
+        activePrepareJob?.cancel()
+        _importTaskState.value = ImportTaskState(
+            phase = ImportTaskPhase.EXTRACTING,
+            targetRepoKey = targetRepoKey,
+            title = if (isFromArtifact) "Artifact build" else "Archive",
+            fileName = entry.leafName,
+            statusText = "Extracting ${entry.leafName}…",
+            isFromArtifact = isFromArtifact
+        )
+        activePrepareJob = viewModelScope.launch {
+            val extractedResult = runCatching {
+                withContext(Dispatchers.IO) {
+                    val hasStorage = localExplorer.hasStorageAccess()
+                    val destDir = if (hasStorage) {
+                        localExplorer.ensureNawvDirectories()
+                        localExplorer.nawvDownloadDir
+                    } else {
+                        File(getApplication<Application>().cacheDir, "downloads").apply { mkdirs() }
+                    }
+                    val safeLeaf = entry.leafName.replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+                        .ifBlank { "extracted.apk" }
+                    val destFile = File(destDir, safeLeaf)
+                    ZipFile(zipFile).use { zip ->
+                        val ze = zip.getEntry(entry.entryName)
+                            ?: throw IllegalStateException("Entry ${entry.leafName} missing in archive.")
+                        zip.getInputStream(ze).use { input ->
+                            FileOutputStream(destFile).use { output ->
+                                input.copyTo(output, bufferSize = 64 * 1024)
+                            }
+                        }
+                    }
+                    destFile
+                }
+            }
+            extractedResult.onSuccess { apkFile ->
+                localExplorer.refresh()
+                prepareAndPromptInstall(
+                    apkFile = apkFile,
+                    displayName = apkFile.name,
+                    targetRepoKey = targetRepoKey,
+                    isFromArtifact = isFromArtifact,
+                    isFreshDownload = true,
+                    onError = onError
+                )
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                val msg = err.message ?: "Failed to extract ${entry.leafName}."
+                _importTaskState.update {
+                    it.copy(phase = ImportTaskPhase.ERROR, errorMessage = msg, statusText = "")
+                }
+                onError(msg)
+                showToast(msg)
+            }
+        }
+    }
+
+    /**
+     * Inline card-driven flow: inspects signature, locally V3-signs if unsigned (without opening
+     * the patching modal), and launches the Android package installer directly.
+     */
+    private fun prepareAndPromptInstall(
+        apkFile: File,
+        displayName: String,
+        targetRepoKey: String?,
+        isFromArtifact: Boolean,
+        isFreshDownload: Boolean,
+        onError: (String) -> Unit
+    ) {
+        activePrepareJob?.cancel()
+        _importTaskState.value = ImportTaskState(
+            phase = ImportTaskPhase.SIGNING,
+            targetRepoKey = targetRepoKey,
+            title = if (isFromArtifact) "Artifact build" else displayName,
+            fileName = displayName,
+            statusText = "Checking signature…",
+            isFromArtifact = isFromArtifact
+        )
+        activePrepareJob = viewModelScope.launch {
+            val outcome = runCatching {
+                val sigInfo = withContext(Dispatchers.IO) { signManager.inspectApkSignature(apkFile) }
+                val shouldSign = !sigInfo.isSigned && (settings.value.autoSignUnsigned || isFromArtifact)
+                val readyFile: File
+                var signedLocally = false
+                if (shouldSign) {
+                    _importTaskState.update {
+                        it.copy(
+                            phase = ImportTaskPhase.SIGNING,
+                            statusText = "Signing (V3)…"
+                        )
+                    }
+                    val localDir = localExplorer.localCacheDir.apply { mkdirs() }
+                    val safeName = apkFile.nameWithoutExtension
+                        .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+                        .trim('_', '.')
+                        .ifBlank { "signed_app" }
+                        .take(64) + ".apk"
+                    val outputFile = File(localDir, safeName)
+                    val meta = installManager.readApkMetadata(apkFile)
+                    val report = ByoApkPatcher.patchAndSign(
+                        signManager = signManager,
+                        inputApk = apkFile,
+                        outputSignedApk = outputFile,
+                        config = ByoApkPatchConfig(
+                            appName = "",
+                            applicationId = meta?.packageName.orEmpty(),
+                            versionName = meta?.versionName.orEmpty(),
+                            versionCode = meta?.versionCode ?: 1L,
+                            originalPackageName = meta?.packageName.orEmpty(),
+                            originalAppName = "",
+                            originalVersionName = meta?.versionName.orEmpty(),
+                            originalVersionCode = meta?.versionCode ?: 1L,
+                            customIconPngBytes = null,
+                            resignLocally = true
+                        )
+                    )
+                    readyFile = report.outputApk
+                    signedLocally = true
+                    localExplorer.refresh()
+                } else {
+                    readyFile = apkFile
+                    if (isFreshDownload) localExplorer.refresh()
+                }
+
+                val parsedMeta = installManager.readApkMetadata(readyFile)
+                Triple(readyFile, parsedMeta, signedLocally)
+            }
+            outcome.onSuccess { (readyFile, parsedMeta, signedLocally) ->
+                val pkg = parsedMeta?.packageName.orEmpty()
+                val label = readyFile.nameWithoutExtension
+                    .ifBlank { pkg.substringAfterLast('.').replaceFirstChar { it.uppercase() } }
+                val ver = parsedMeta?.versionName.orEmpty()
+                _importTaskState.value = ImportTaskState(
+                    phase = ImportTaskPhase.READY,
+                    targetRepoKey = targetRepoKey,
+                    title = label,
+                    fileName = readyFile.name,
+                    readyApkPath = readyFile.absolutePath,
+                    readyPackageName = pkg,
+                    readyAppName = label,
+                    readyVersionName = ver,
+                    wasSignedLocally = signedLocally,
+                    isFromArtifact = isFromArtifact,
+                    statusText = when {
+                        signedLocally -> "Signed (V3) · Ready to install"
+                        !isFreshDownload -> "Ready to install"
+                        else -> "Downloaded · Ready to install"
                     }
                 )
+                if (!installManager.canRequestPackageInstalls()) {
+                    openInstallPermissionGuide()
+                    showToast("Allow \"Install unknown apps\" to install $label")
+                } else {
+                    _importTaskState.update {
+                        it.copy(
+                            phase = ImportTaskPhase.INSTALLING,
+                            statusText = "Installing in background…"
+                        )
+                    }
+                    installManager.installApk(
+                        apkFile = readyFile,
+                        expectedPackageName = pkg,
+                        displayLabel = label
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                val msg = err.message ?: "Failed to prepare APK for install."
+                _importTaskState.update {
+                    it.copy(phase = ImportTaskPhase.ERROR, errorMessage = msg, statusText = "")
+                }
+                onError(msg)
+                showToast(msg)
             }
         }
     }
@@ -676,10 +1130,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             asset.downloadUrl
         }
+        val repoKey = "${release.owner.lowercase()}/${release.repo.lowercase()}"
         _prefilledImportUrl.value = asset.downloadUrl
         downloadFromUrl(
             rawUrl = targetDownloadUrl,
             expectedFileName = asset.name,
+            targetRepoKey = repoKey,
             onDownloaded = {
                 viewModelScope.launch {
                     settingsStore.markGitHubRepoDownloaded(
@@ -691,6 +1147,155 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         ) { errMsg ->
             _gitHubImportState.update { it.copy(errorMessage = errMsg) }
+        }
+    }
+
+    fun openArtifactsForRepo(saved: SavedGitHubRepo) {
+        val ref = GitHubRepoRef.create(saved.owner, saved.repo) ?: return
+        fetchAndDownloadGitHubArtifacts(
+            target = GitHubActionsUrlTarget(owner = ref.owner, repo = ref.repo),
+            forceOpenChooser = true,
+            onError = { msg -> showToast(msg) }
+        )
+    }
+
+    fun downloadGitHubArtifact(artifact: GitHubArtifact) {
+        _artifactPickerState.value = null
+        val repoKey = if (artifact.owner.isNotBlank() && artifact.repo.isNotBlank()) {
+            "${artifact.owner.lowercase()}/${artifact.repo.lowercase()}"
+        } else null
+        if (artifact.owner.isNotBlank() && artifact.repo.isNotBlank()) {
+            viewModelScope.launch {
+                settingsStore.upsertSavedGitHubRepo(
+                    SavedGitHubRepo(
+                        owner = artifact.owner,
+                        repo = artifact.repo,
+                        addedAtMillis = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
+        downloadFromUrl(
+            rawUrl = artifact.archiveDownloadUrl,
+            expectedFileName = artifact.displayZipName,
+            targetRepoKey = repoKey,
+            isFromArtifact = true,
+            forceRedownload = false,
+            onDownloaded = {
+                if (artifact.owner.isNotBlank() && artifact.repo.isNotBlank()) {
+                    viewModelScope.launch {
+                        val label = artifact.shortSha.ifBlank { "ci-${artifact.id}" }
+                        settingsStore.markGitHubRepoDownloaded(
+                            owner = artifact.owner,
+                            repo = artifact.repo,
+                            tagName = label
+                        )
+                    }
+                }
+            }
+        ) { errMsg ->
+            _gitHubImportState.update { it.copy(errorMessage = errMsg) }
+        }
+    }
+
+    fun fetchAndDownloadGitHubArtifacts(
+        target: GitHubActionsUrlTarget,
+        forceOpenChooser: Boolean = false,
+        onError: (String) -> Unit = {}
+    ) {
+        val ref = target.repoRef
+        activeGitHubFetchJob?.cancel()
+        _importTaskState.value = ImportTaskState(
+            phase = ImportTaskPhase.FETCHING,
+            targetRepoKey = ref.storageKey,
+            title = ref.fullName,
+            statusText = if (target.artifactId != null) "Preparing artifact…" else "Fetching CI artifacts…",
+            isFromArtifact = true
+        )
+        _gitHubImportState.update {
+            it.copy(
+                isFetchingRelease = true,
+                activeRepoKey = ref.storageKey,
+                errorMessage = null
+            )
+        }
+        activeGitHubFetchJob = viewModelScope.launch {
+            settingsStore.upsertSavedGitHubRepo(
+                SavedGitHubRepo(
+                    owner = ref.owner,
+                    repo = ref.repo,
+                    addedAtMillis = System.currentTimeMillis()
+                )
+            )
+            val patToken = gitHubPat.loadSavedToken()
+            // Direct artifact URL -> download straight away
+            val directZipUrl = target.apiArtifactZipUrl
+            if (directZipUrl != null) {
+                activeGitHubFetchJob = null
+                _gitHubImportState.update { it.copy(isFetchingRelease = false, activeRepoKey = null) }
+                if (patToken.isNullOrBlank()) {
+                    val msg = "GitHub requires a token to download Actions artifacts. Add one in Settings."
+                    _importTaskState.update { it.copy(phase = ImportTaskPhase.ERROR, errorMessage = msg) }
+                    onError(msg)
+                    showToast(msg)
+                    return@launch
+                }
+                downloadFromUrl(
+                    rawUrl = directZipUrl,
+                    expectedFileName = "${ref.repo}_artifact_${target.artifactId}.zip",
+                    targetRepoKey = ref.storageKey,
+                    isFromArtifact = true,
+                    onError = onError
+                )
+                return@launch
+            }
+
+            val result = runCatching {
+                GitHubReleaseClient.fetchRepoArtifacts(
+                    ref = ref,
+                    authToken = patToken,
+                    workflowRunId = target.workflowRunId
+                )
+            }
+            activeGitHubFetchJob = null
+            _gitHubImportState.update { it.copy(isFetchingRelease = false, activeRepoKey = null) }
+
+            result.onSuccess { artifactsResult ->
+                if (artifactsResult.artifacts.isEmpty()) {
+                    val msg = "No active Actions artifacts found for ${ref.fullName}."
+                    _importTaskState.update { it.copy(phase = ImportTaskPhase.ERROR, errorMessage = msg) }
+                    onError(msg)
+                    showToast(msg)
+                    return@onSuccess
+                }
+                val resolution = GitHubReleaseClient.resolvePreferredArtifact(
+                    artifacts = artifactsResult.artifacts,
+                    supportedAbis = _uiState.value.deviceAbis
+                )
+                if (!forceOpenChooser && resolution.preferredArtifact != null && !resolution.isAmbiguous) {
+                    downloadGitHubArtifact(resolution.preferredArtifact)
+                } else {
+                    _importTaskState.value = ImportTaskState()
+                    _artifactPickerState.value = GitHubArtifactPickerState(
+                        owner = ref.owner,
+                        repo = ref.repo,
+                        artifacts = artifactsResult.artifacts,
+                        workflowRunId = target.workflowRunId,
+                        reason = if (forceOpenChooser) {
+                            "Choose an active workflow artifact to download."
+                        } else {
+                            resolution.reason
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                val msg = err.message ?: "Failed to load Actions artifacts."
+                _importTaskState.update { it.copy(phase = ImportTaskPhase.ERROR, errorMessage = msg) }
+                _gitHubImportState.update { it.copy(errorMessage = msg) }
+                onError(msg)
+                showToast(msg)
+            }
         }
     }
 
@@ -712,14 +1317,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 displayName = localFileFromEntry.name,
                 kind = kind,
                 isFreshDownload = false,
+                targetRepoKey = saved.storageKey,
                 onError = { errMsg -> _gitHubImportState.update { it.copy(errorMessage = errMsg) } }
             )
             return
         }
         val uriFromEntry = matchedEntry?.uriString?.takeIf { it.isNotBlank() }?.let(Uri::parse)
         if (uriFromEntry != null) {
-            showToast("Opening ${matchedEntry.rawFileName}")
-            byoApk.loadApkFromUri(uriFromEntry, deleteSourceAfterSign = false)
+            val pkg = knownPackageName?.takeIf { it.isNotBlank() }
+            if (pkg != null) {
+                val launchIntent = getApplication<Application>().packageManager.getLaunchIntentForPackage(pkg)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { getApplication<Application>().startActivity(launchIntent) }
+                    return
+                }
+            }
+            byoApk.loadApkFromUri(uriFromEntry, deleteSourceAfterSign = false, openDrawer = true)
             return
         }
         val recordedFile = settings.value.downloadedFiles.firstOrNull { record ->
@@ -740,6 +1354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 displayName = recordedFile.name,
                 kind = kind,
                 isFreshDownload = false,
+                targetRepoKey = saved.storageKey,
                 onError = { errMsg -> _gitHubImportState.update { it.copy(errorMessage = errMsg) } }
             )
             return
@@ -818,6 +1433,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
 
                 if (release.assets.isEmpty()) {
+                    // Fallback to GitHub Actions artifacts if a token is connected
+                    if (!patToken.isNullOrBlank()) {
+                        activeGitHubFetchJob = null
+                        fetchAndDownloadGitHubArtifacts(
+                            target = GitHubActionsUrlTarget(owner = ref.owner, repo = ref.repo),
+                            forceOpenChooser = false,
+                            onError = onError
+                        )
+                        return@onSuccess
+                    }
                     val msg = "${release.fullName} ${release.tagName} has no APK or ZIP assets."
                     _gitHubImportState.value = GitHubImportUiState(
                         deviceAbis = deviceAbis,
@@ -873,6 +1498,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 downloadFromUrl(
                     rawUrl = targetDownloadUrl,
                     expectedFileName = target.name,
+                    targetRepoKey = "${release.owner.lowercase()}/${release.repo.lowercase()}",
                     onDownloaded = {
                         viewModelScope.launch {
                             settingsStore.markGitHubRepoDownloaded(
@@ -889,6 +1515,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { err ->
                 if (err is CancellationException) return@onFailure
                 val msg = err.message ?: "Failed to fetch latest release from GitHub."
+                // If there is no latest release (common for CI-only repos), automatically check Actions artifacts.
+                if (msg.contains("No latest release", ignoreCase = true) && !patToken.isNullOrBlank()) {
+                    fetchAndDownloadGitHubArtifacts(
+                        target = GitHubActionsUrlTarget(owner = ref.owner, repo = ref.repo),
+                        forceOpenChooser = false,
+                        onError = onError
+                    )
+                    return@onFailure
+                }
                 _gitHubImportState.value = GitHubImportUiState(
                     deviceAbis = deviceAbis,
                     errorMessage = msg
@@ -907,11 +1542,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         selectHomeTab(NawvHomeTab.IMPORT)
         _prefilledImportUrl.value = extracted
+        val actionsTarget = GitHubActionsUrlTarget.parse(extracted)
         val isDirectAsset = extracted.substringBefore('?').substringBefore('#').lowercase().let {
             it.contains("/releases/download/") || it.endsWith(".apk") || it.endsWith(".zip")
         }
-        val ghRef = if (!isDirectAsset) GitHubRepoRef.parseFromGitHubUrl(extracted) else null
+        val ghRef = if (!isDirectAsset && actionsTarget == null) GitHubRepoRef.parseFromGitHubUrl(extracted) else null
         when {
+            actionsTarget != null -> fetchAndDownloadGitHubArtifacts(actionsTarget)
             ghRef != null -> addAndDownloadGitHubRepo(ghRef.owner, ghRef.repo)
             RemoteUrlDownloader.isHttpOrHttps(extracted) -> downloadFromUrl(extracted)
             RemoteUrlDownloader.isFtp(extracted) -> showToast("FTP downloads are not implemented yet.")

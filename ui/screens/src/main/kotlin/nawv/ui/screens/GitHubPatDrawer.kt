@@ -184,7 +184,8 @@ fun GitHubPatDrawer(
     val gh = LocalGitHubColors.current
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val tokenUrl = GitHubPatTokenType.CLASSIC.createUrl
+    var selectedTokenType by remember { mutableStateOf(GitHubPatTokenType.FINE_GRAINED) }
+    val tokenUrl = selectedTokenType.createUrl
 
     var showToken by remember { mutableStateOf(false) }
 
@@ -251,7 +252,7 @@ fun GitHubPatDrawer(
                             color = gh.inkPrimary
                         )
                         Text(
-                            text = "GraphQL · Private repos · 15m checks",
+                            text = "Private repos · CI artifacts · Update checks",
                             style = MaterialTheme.typography.bodySmall,
                             color = gh.inkMuted
                         )
@@ -412,8 +413,40 @@ fun GitHubPatDrawer(
                     letterSpacing = 0.8.sp,
                     color = gh.inkMuted
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    GitHubPatTokenType.entries.forEach { tokenType ->
+                        val isSelected = selectedTokenType == tokenType
+                        Surface(
+                            onClick = { selectedTokenType = tokenType },
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isSelected) gh.accentTint else gh.surfaceSubtle,
+                            border = BorderStroke(
+                                0.75.dp,
+                                if (isSelected) gh.accent.copy(alpha = 0.55f) else gh.border
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("github_pat_type_${tokenType.name.lowercase()}")
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = tokenType.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (isSelected) gh.accentBright else gh.inkSecondary
+                                )
+                            }
+                        }
+                    }
+                }
                 Text(
-                    text = "All repos (repo scope pre-filled).",
+                    text = selectedTokenType.expirationHint + " Click Generate token, copy it, and paste below.",
                     style = MaterialTheme.typography.bodySmall,
                     color = gh.inkSecondary
                 )

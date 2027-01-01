@@ -11,6 +11,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import nawv.data.model.GitHubAccountInfo
+import nawv.data.model.GitHubArtifact
+import nawv.data.model.GitHubArtifactsResult
 import nawv.data.model.GitHubLatestRelease
 import nawv.data.model.GitHubRateLimitInfo
 import nawv.data.model.GitHubReleaseAsset
@@ -140,7 +142,7 @@ object GitHubReleaseClient {
         supportedAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
     ): GitHubGraphQlBatchResult = withContext(Dispatchers.IO) {
         val cleanToken = token.trim()
-        require(cleanToken.isNotEmpty()) { "GitHub token is required for GraphQL queries." }
+        require(cleanToken.isNotEmpty()) { "GitHub token is required." }
         val uniqueRefs = refs.distinctBy { it.storageKey }
         if (uniqueRefs.isEmpty()) {
             val account = runCatching { fetchAuthenticatedUser(cleanToken) }.getOrNull()
@@ -366,12 +368,12 @@ object GitHubReleaseClient {
             if (code == 403 || code == 429) {
                 val remaining = conn.getHeaderField("X-RateLimit-Remaining")
                 if (remaining == "0" || code == 429) {
-                    throw IllegalStateException("GitHub GraphQL rate limit reached. Try again later.")
+                    throw IllegalStateException("GitHub rate limit reached. Try again later.")
                 }
-                throw IllegalStateException("Access denied by GitHub GraphQL API (HTTP $code).")
+                throw IllegalStateException("Access denied by GitHub (HTTP $code).")
             }
             if (code !in 200..299) {
-                throw IllegalStateException("GitHub GraphQL API returned HTTP $code.")
+                throw IllegalStateException("GitHub returned HTTP $code.")
             }
 
             return readBoundedBody(conn)
@@ -455,9 +457,9 @@ object GitHubReleaseClient {
                         conn.disconnect()
                         if (remaining == "0" || code == 429) {
                             val limitMsg = if (cleanToken == null) {
-                                "GitHub API rate limit reached (60 req/hr per IP). Connect a PAT to use GraphQL (5,000 req/hr)."
+                                "GitHub rate limit reached. Connect a GitHub token in Settings to raise the limit."
                             } else {
-                                "GitHub API rate limit reached. Try again later."
+                                "GitHub rate limit reached. Try again later."
                             }
                             throw IllegalStateException(limitMsg)
                         }
@@ -581,6 +583,265 @@ object GitHubReleaseClient {
             htmlUrl = if (isAllowedGitHubDownloadUrl(htmlUrl)) htmlUrl else "",
             assets = sorted,
             isPrivate = isPrivate
+        )
+    }
+
+    data class GitHubArtifactResolution(
+        val preferredArtifact: GitHubArtifact?,
+        val isAmbiguous: Boolean,
+        val reason: String = ""
+    )
+
+    data class ZipEntryResolution(
+        val preferredEntry: ZipCentralDirectoryScanner.ZipApkEntryInfo?,
+        val isAmbiguous: Boolean,
+        val reason: String = ""
+    )
+
+    suspend fun fetchRepoArtifacts(
+        ref: GitHubRepoRef,
+        authToken: String?,
+        workflowRunId: Long? = null
+    ): GitHubArtifactsResult = withContext(Dispatchers.IO) {
+        val cleanToken = authToken?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalStateException(
+                "GitHub requires a token to download Actions artifacts. Add one in Settings."
+            )
+        val encodedOwner = URLEncoder.encode(ref.owner, "UTF-8")
+        val encodedRepo = URLEncoder.encode(ref.repo, "UTF-8")
+        val endpoint = if (workflowRunId != null && workflowRunId > 0L) {
+            "$API_BASE/repos/$encodedOwner/$encodedRepo/actions/runs/$workflowRunId/artifacts?per_page=30"
+        } else {
+            "$API_BASE/repos/$encodedOwner/$encodedRepo/actions/artifacts?per_page=30"
+        }
+
+        var currentUrl = URL(endpoint)
+        var connection: HttpURLConnection? = null
+        var redirects = 0
+        try {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val conn = (currentUrl.openConnection() as? HttpURLConnection)
+                    ?: throw IllegalStateException("Unsupported connection type.")
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = READ_TIMEOUT_MS
+                conn.requestMethod = "GET"
+                conn.setRequestProperty("Accept", "application/vnd.github+json")
+                conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                conn.setRequestProperty("User-Agent", "nawv-android-installer/1.0")
+                if (currentUrl.host.equals("api.github.com", ignoreCase = true)) {
+                    conn.setRequestProperty("Authorization", "Bearer $cleanToken")
+                }
+                conn.connect()
+
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (location.isNullOrBlank()) {
+                        throw IllegalStateException("GitHub redirect missing Location header.")
+                    }
+                    if (++redirects > MAX_REDIRECTS) {
+                        throw IllegalStateException("Too many redirects from GitHub.")
+                    }
+                    val nextUrl = URL(currentUrl, location)
+                    if (!nextUrl.protocol.equals("https", ignoreCase = true) ||
+                        !nextUrl.host.equals("api.github.com", ignoreCase = true)
+                    ) {
+                        throw IllegalStateException("Blocked unexpected redirect host: ${nextUrl.host}")
+                    }
+                    currentUrl = nextUrl
+                    continue
+                }
+                if (code == 401) {
+                    conn.disconnect()
+                    throw IllegalStateException(
+                        "GitHub token rejected (HTTP 401). Update your token in Settings."
+                    )
+                }
+                if (code == 403 || code == 429) {
+                    val remaining = conn.getHeaderField("X-RateLimit-Remaining")
+                    conn.disconnect()
+                    if (remaining == "0" || code == 429) {
+                        throw IllegalStateException("GitHub rate limit reached. Try again later.")
+                    }
+                    throw IllegalStateException(
+                        "Token lacks Actions read access for ${ref.fullName} (HTTP $code)."
+                    )
+                }
+                if (code == 404) {
+                    conn.disconnect()
+                    throw IllegalStateException(
+                        "No Actions artifacts found for ${ref.fullName}."
+                    )
+                }
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    throw IllegalStateException("GitHub returned HTTP $code while loading artifacts.")
+                }
+                connection = conn
+                break
+            }
+
+            val conn = connection ?: throw IllegalStateException("Failed to reach GitHub.")
+            val body = readBoundedBody(conn)
+            parseArtifactsJson(ref = ref, jsonBody = body, workflowRunId = workflowRunId)
+        } finally {
+            runCatching { connection?.disconnect() }
+        }
+    }
+
+    fun parseArtifactsJson(
+        ref: GitHubRepoRef,
+        jsonBody: String,
+        workflowRunId: Long? = null
+    ): GitHubArtifactsResult {
+        val root = JSONObject(jsonBody)
+        val array = root.optJSONArray("artifacts")
+        val list = mutableListOf<GitHubArtifact>()
+        if (array != null) {
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val expired = obj.optBoolean("expired", false)
+                if (expired) continue
+                val id = obj.optLong("id", -1L)
+                val name = obj.optString("name").trim()
+                val sizeBytes = obj.optLong("size_in_bytes", 0L).coerceAtLeast(0L)
+                val archiveUrl = obj.optString("archive_download_url").trim()
+                if (id <= 0L || name.isBlank() || !isAllowedGitHubDownloadUrl(archiveUrl)) continue
+                val createdAt = obj.optString("created_at").trim()
+                val expiresAt = obj.optString("expires_at").trim()
+                val runObj = obj.optJSONObject("workflow_run")
+                val runId = runObj?.optLong("id", -1L)?.takeIf { it > 0L } ?: workflowRunId
+                val headBranch = runObj?.optString("head_branch")?.trim()
+                    ?.takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
+                val headSha = runObj?.optString("head_sha")?.trim()
+                    ?.takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
+                list.add(
+                    GitHubArtifact(
+                        id = id,
+                        name = name,
+                        sizeBytes = sizeBytes,
+                        archiveDownloadUrl = archiveUrl,
+                        expired = false,
+                        createdAt = createdAt,
+                        expiresAt = expiresAt,
+                        workflowRunId = runId,
+                        headBranch = headBranch,
+                        headSha = headSha,
+                        owner = ref.owner,
+                        repo = ref.repo
+                    )
+                )
+            }
+        }
+        val sorted = list.sortedByDescending { it.createdAt }
+        return GitHubArtifactsResult(
+            owner = ref.owner,
+            repo = ref.repo,
+            artifacts = sorted,
+            workflowRunId = workflowRunId
+        )
+    }
+
+    /**
+     * Resolves an Actions artifact automatically only when unambiguous (single active artifact,
+     * or a single unique ABI match inside the latest workflow run). Otherwise flags [isAmbiguous]
+     * so the UI opens a chooser drawer.
+     */
+    fun resolvePreferredArtifact(
+        artifacts: List<GitHubArtifact>,
+        supportedAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    ): GitHubArtifactResolution {
+        val active = artifacts.filterNot { it.expired }
+        if (active.isEmpty()) {
+            return GitHubArtifactResolution(
+                preferredArtifact = null,
+                isAmbiguous = false,
+                reason = "No active (unexpired) artifacts available."
+            )
+        }
+        if (active.size == 1) {
+            return GitHubArtifactResolution(preferredArtifact = active.first(), isAmbiguous = false)
+        }
+
+        // Group to the latest workflow run when run IDs are present
+        val latestRunId = active.firstNotNullOfOrNull { it.workflowRunId }
+        val pool = if (latestRunId != null) {
+            active.filter { it.workflowRunId == latestRunId }
+        } else {
+            active
+        }
+        if (pool.size == 1 && active.mapNotNull { it.workflowRunId }.distinct().size <= 1) {
+            return GitHubArtifactResolution(preferredArtifact = pool.first(), isAmbiguous = false)
+        }
+
+        val normalizedDeviceAbis = normalizeDeviceAbis(supportedAbis)
+        val primaryAbi = normalizedDeviceAbis.firstOrNull()
+        val withAbis = pool.map { art -> art to detectAssetAbis(art.name) }
+        val matchingPrimary = if (primaryAbi != null) {
+            withAbis.filter { primaryAbi in it.second }
+        } else {
+            emptyList()
+        }
+        if (matchingPrimary.size == 1 && pool.size == active.size) {
+            return GitHubArtifactResolution(
+                preferredArtifact = matchingPrimary.first().first,
+                isAmbiguous = false
+            )
+        }
+
+        val distinctRuns = active.mapNotNull { it.workflowRunId }.distinct().size
+        val reason = when {
+            distinctRuns > 1 -> "Multiple builds and workflow runs found — choose an artifact to download."
+            else -> "Multiple artifacts found in this build — choose which one to download."
+        }
+        return GitHubArtifactResolution(
+            preferredArtifact = null,
+            isAmbiguous = true,
+            reason = reason
+        )
+    }
+
+    /**
+     * Resolves an APK entry inside a downloaded ZIP/artifact archive. Returns unambiguous match
+     * when there is only 1 APK, or a unique primary ABI match; otherwise flags [isAmbiguous].
+     */
+    fun resolvePreferredZipEntry(
+        entries: List<ZipCentralDirectoryScanner.ZipApkEntryInfo>,
+        supportedAbis: List<String> = Build.SUPPORTED_ABIS?.toList().orEmpty()
+    ): ZipEntryResolution {
+        if (entries.isEmpty()) {
+            return ZipEntryResolution(
+                preferredEntry = null,
+                isAmbiguous = false,
+                reason = "No .apk files found inside this archive."
+            )
+        }
+        if (entries.size == 1) {
+            return ZipEntryResolution(preferredEntry = entries.first(), isAmbiguous = false)
+        }
+        val normalizedDeviceAbis = normalizeDeviceAbis(supportedAbis)
+        val primaryAbi = normalizedDeviceAbis.firstOrNull()
+        if (primaryAbi != null) {
+            val matching = entries.filter { primaryAbi in detectAssetAbis(it.leafName) }
+            if (matching.size == 1) {
+                return ZipEntryResolution(preferredEntry = matching.first(), isAmbiguous = false)
+            }
+        }
+        val universal = entries.filter { isExplicitUniversalAsset(it.leafName) }
+        if (universal.size == 1 && entries.none { entry ->
+                val abis = detectAssetAbis(entry.leafName)
+                primaryAbi != null && primaryAbi in abis
+            }
+        ) {
+            return ZipEntryResolution(preferredEntry = universal.first(), isAmbiguous = false)
+        }
+        return ZipEntryResolution(
+            preferredEntry = null,
+            isAmbiguous = true,
+            reason = "This archive contains ${entries.size} APKs — choose which one to install."
         )
     }
 

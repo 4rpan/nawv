@@ -72,7 +72,13 @@ class ApkInstallManager(private val context: Context) {
         }
     }
 
-    suspend fun installApk(apkFile: File, expectedPackageName: String): Int =
+    suspend fun installApk(
+        apkFile: File,
+        expectedPackageName: String,
+        displayLabel: String = "",
+        notificationId: Int = -1,
+        showNotification: Boolean = true
+    ): Int =
         withContext(Dispatchers.IO) {
             require(apkFile.exists() && apkFile.length() > 0L) {
                 "Signed APK file does not exist or is empty."
@@ -82,6 +88,16 @@ class ApkInstallManager(private val context: Context) {
                     "Android could not parse this APK's manifest (corrupted archive, split bundle, or unsupported format)."
                 )
             val resolvedPackage = parsedMeta.packageName.ifBlank { expectedPackageName }
+            val resolvedLabel = displayLabel.trim().ifBlank {
+                apkFile.nameWithoutExtension.ifBlank {
+                    resolvedPackage.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+                }
+            }
+            val resolvedNotificationId = if (notificationId >= 0) {
+                notificationId
+            } else {
+                InstallNotificationHelper.notificationIdFor(resolvedPackage, resolvedLabel)
+            }
 
             val packageInstaller = context.packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(
@@ -112,6 +128,8 @@ class ApkInstallManager(private val context: Context) {
                 val callbackIntent = Intent(context, InstallResultReceiver::class.java).apply {
                     action = "nawv.installer.ACTION_INSTALL_RESULT_$sessionId"
                     putExtra(InstallResultReceiver.EXTRA_TARGET_PACKAGE, resolvedPackage)
+                    putExtra(InstallResultReceiver.EXTRA_TARGET_LABEL, resolvedLabel)
+                    putExtra(InstallResultReceiver.EXTRA_NOTIFICATION_ID, resolvedNotificationId)
                 }
 
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or
@@ -128,6 +146,18 @@ class ApkInstallManager(private val context: Context) {
                     flags
                 )
                 session.commit(pendingIntent.intentSender)
+                if (showNotification) {
+                    InstallNotificationHelper.notifyInstalling(
+                        context = context,
+                        displayName = resolvedLabel,
+                        packageName = resolvedPackage,
+                        notificationId = resolvedNotificationId
+                    )
+                    InstallNotificationHelper.showToastOnMain(
+                        context = context,
+                        message = "Installing $resolvedLabel in background…"
+                    )
+                }
                 sessionId
             } catch (t: Throwable) {
                 runCatching { session.abandon() }

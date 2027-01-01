@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -15,12 +16,20 @@ data class InstallSessionResult(
     val status: Int,
     val message: String,
     val rawMessage: String = "",
-    val confirmIntent: Intent?
+    val confirmIntent: Intent?,
+    val displayLabel: String = ""
 )
 
 object InstallEventBus {
     private val _events = MutableSharedFlow<InstallSessionResult>(extraBufferCapacity = 32)
     val events: SharedFlow<InstallSessionResult> = _events.asSharedFlow()
+    private val foregroundListenerActive = AtomicBoolean(false)
+
+    fun setForegroundListenerActive(active: Boolean) {
+        foregroundListenerActive.set(active)
+    }
+
+    fun hasForegroundListener(): Boolean = foregroundListenerActive.get()
 
     fun emit(result: InstallSessionResult) {
         _events.tryEmit(result)
@@ -38,7 +47,13 @@ class InstallResultReceiver : BroadcastReceiver() {
         val packageName = intent.getStringExtra(EXTRA_TARGET_PACKAGE)?.takeIf { it.isNotBlank() }
             ?: intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)?.takeIf { it.isNotBlank() }
             ?: ""
+        val displayLabel = intent.getStringExtra(EXTRA_TARGET_LABEL)?.takeIf { it.isNotBlank() }
+            ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
         val rawMessage = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
+        val notificationId = intent.getIntExtra(
+            EXTRA_NOTIFICATION_ID,
+            InstallNotificationHelper.notificationIdFor(packageName, displayLabel)
+        )
 
         val confirmIntent: Intent? = if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -51,9 +66,60 @@ class InstallResultReceiver : BroadcastReceiver() {
             null
         }
 
-        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION && confirmIntent != null) {
-            confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            runCatching { context.startActivity(confirmIntent) }
+        val message = friendlyMessage(status, rawMessage)
+        val hasUiListener = InstallEventBus.hasForegroundListener()
+
+        when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                if (confirmIntent != null) {
+                    confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    InstallNotificationHelper.notifyAwaitingConfirmation(
+                        context = context,
+                        displayName = displayLabel,
+                        packageName = packageName,
+                        confirmIntent = confirmIntent,
+                        notificationId = notificationId
+                    )
+                    runCatching { context.startActivity(confirmIntent) }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                InstallNotificationHelper.notifySuccess(
+                    context = context,
+                    displayName = displayLabel,
+                    packageName = packageName,
+                    notificationId = notificationId
+                )
+                if (!hasUiListener) {
+                    InstallNotificationHelper.showToastOnMain(
+                        context,
+                        "${displayLabel.ifBlank { "App" }} installed"
+                    )
+                }
+            }
+            PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                InstallNotificationHelper.notifyCancelled(
+                    context = context,
+                    displayName = displayLabel,
+                    packageName = packageName,
+                    notificationId = notificationId
+                )
+                if (!hasUiListener) {
+                    InstallNotificationHelper.showToastOnMain(context, "Installation cancelled")
+                }
+            }
+            else -> {
+                InstallNotificationHelper.notifyFailure(
+                    context = context,
+                    displayName = displayLabel,
+                    packageName = packageName,
+                    message = message,
+                    notificationId = notificationId
+                )
+                if (!hasUiListener) {
+                    InstallNotificationHelper.showToastOnMain(context, message)
+                }
+            }
         }
 
         InstallEventBus.emit(
@@ -61,9 +127,10 @@ class InstallResultReceiver : BroadcastReceiver() {
                 sessionId = sessionId,
                 packageName = packageName,
                 status = status,
-                message = friendlyMessage(status, rawMessage),
+                message = message,
                 rawMessage = rawMessage,
-                confirmIntent = confirmIntent
+                confirmIntent = confirmIntent,
+                displayLabel = displayLabel
             )
         )
     }
@@ -103,5 +170,7 @@ class InstallResultReceiver : BroadcastReceiver() {
 
     companion object {
         const val EXTRA_TARGET_PACKAGE = "nawv.installer.EXTRA_TARGET_PACKAGE"
+        const val EXTRA_TARGET_LABEL = "nawv.installer.EXTRA_TARGET_LABEL"
+        const val EXTRA_NOTIFICATION_ID = "nawv.installer.EXTRA_NOTIFICATION_ID"
     }
 }
